@@ -1,0 +1,29 @@
+# Runtime data
+data/
+*.log
+*.pid
+*.sock
+
+# Local build outputs
+build-arm64/
+*.o
+*.so
+
+# Proprietary / large binary assets (provide via Releases or local SDK)
+backends/qcom_npu/runtime/
+backends/qcom_npu/models/*.bin
+backends/qcom_npu/weights/*.npz
+backends/qcom_npu/qnn_runner
+backends/qcom_npu/cfss_offline
+*.apk
+*.zip
+
+# Secrets / device-local files
+token.txt
+*.pem
+*.key
+.idea/
+.vscode/
+.DS_Store
+__pycache__/
+*.pyc

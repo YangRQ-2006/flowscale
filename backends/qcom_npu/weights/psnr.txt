@@ -1,0 +1,8 @@
+Lite SR x2 (8,484 params, 556.0 M MAC / 256x256 tile) — DIV2K valid, 10 crops of 512x512, RGB PSNR
+  model      31.43 dB
+  bicubic    31.85 dB   (x2 factor: bicubic is already a very strong baseline)
+  bilinear   30.88 dB   -> model is +0.55 dB over bilinear, -0.41 dB vs bicubic
+Training: 45 DIV2K HR images at native resolution, random 96x96 LR patches, L1, residual on bilinear.
+
+Lite Flow (34,946 params, 276.5 M MAC / 128x256 frame) — synthetic translations |d| <= 4 px of DIV2K crops
+  EPE ~1.5 px (dominant motion only; fine-tune on Sintel/KITTI for real motion)

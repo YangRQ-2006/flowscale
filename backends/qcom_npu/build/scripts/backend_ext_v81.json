@@ -1,0 +1,6 @@
+{
+  "backend_extensions": {
+    "shared_library_path": "/home/user/Doubao/chats/38459869272848130/qairt/qairt/2.50.0.260828/lib/x86_64-linux-clang/libQnnHtpNetRunExtensions.so",
+    "config_file_path": "/home/user/Doubao/chats/38459869272848130/qcom_npu/backends/qcom_npu/build/scripts/htp_v81.json"
+  }
+}

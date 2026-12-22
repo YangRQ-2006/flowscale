@@ -1,0 +1,26 @@
+{
+  "name": "sr_x2",
+  "file": "sr_x2.bin",
+  "task": "super_resolution",
+  "scale": 2,
+  "backend": "HTP",
+  "htp_arch": "v81",
+  "soc_model": 87,
+  "soc": "SM8850 (Snapdragon 8 Elite Gen 5)",
+  "qairt": "2.50.0.260828",
+  "dtype": "float16",
+  "graph": "sr_x2",
+  "inputs": [
+    {"name": "image", "dims": [1, 256, 256, 3], "layout": "NHWC", "dtype": "float16", "quantization": "none"}
+  ],
+  "outputs": [
+    {"name": "out_image", "dims": [1, 512, 512, 3], "layout": "NHWC", "dtype": "float16", "quantization": "none"}
+  ],
+  "tile": "256x256",
+  "target_ms_per_tile": 10.0,
+  "macs_per_tile": 556007424,
+  "params": 8484,
+  "architecture": "residual ESPCN: bilinear2x(image) [ResizeBilinear, in-graph] + PixelShuffle(DepthToSpace 2) of 3x3 conv 3->24->24->12",
+  "weights": "trained on DIV2K (100 HR images), L1 + residual init at bilinear; see ../../weights/sr_x2.npz",
+  "output_range": "0..1 float, may overshoot slightly at edges -- clamp on host"
+}

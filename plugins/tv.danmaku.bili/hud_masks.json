@@ -1,0 +1,12 @@
+{
+  "_comment": "哔哩哔哩视频 UI/弹幕保护掩码（归一化 0-1）。使用 tools/collect_game.sh tv.danmaku.bili 截图后校准。static=true 为常驻控件/状态栏，dynamic=true 为弹幕/字幕/信息流文案等变化区域。",
+  "screen": {"reference": "auto", "width": 1220, "height": 2656},
+  "regions": [
+    {"name": "top_bar", "x1": 0.0, "y1": 0.0, "x2": 1.0, "y2": 0.12, "static": true, "enabled": true, "note": "顶部状态栏/导航/搜索"},
+    {"name": "bottom_nav", "x1": 0.0, "y1": 0.90, "x2": 1.0, "y2": 1.0, "static": true, "enabled": true, "note": "底部导航/操作栏"},
+    {"name": "right_actions", "x1": 0.80, "y1": 0.40, "x2": 1.0, "y2": 0.90, "static": false, "dynamic": true, "enabled": true, "note": "右侧点赞/投币/收藏/分享按钮"},
+    {"name": "title_caption", "x1": 0.03, "y1": 0.72, "x2": 0.80, "y2": 0.88, "static": false, "dynamic": true, "enabled": true, "note": "视频标题/UP 主/简介"},
+    {"name": "danmaku_area", "x1": 0.0, "y1": 0.12, "x2": 1.0, "y2": 0.45, "static": false, "dynamic": true, "enabled": true, "note": "全屏弹幕区，建议后端检测文字后局部跳过"},
+    {"name": "subtitle_area", "x1": 0.10, "y1": 0.78, "x2": 0.90, "y2": 0.92, "static": false, "dynamic": true, "enabled": true, "note": "字幕区"}
+  ]
+}

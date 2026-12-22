@@ -1,0 +1,23 @@
+{
+  "name": "flow_lite",
+  "file": "flow.bin",
+  "task": "optical_flow",
+  "backend": "HTP",
+  "htp_arch": "v81",
+  "soc_model": 87,
+  "soc": "SM8850 (Snapdragon 8 Elite Gen 5)",
+  "qairt": "2.50.0.260828",
+  "dtype": "float16",
+  "graph": "flow",
+  "inputs": [
+    {"name": "frames", "dims": [1, 128, 256, 6], "layout": "NHWC, channels = prev RGB(3) | next RGB(3)", "dtype": "float16", "quantization": "none"}
+  ],
+  "outputs": [
+    {"name": "flow", "dims": [1, 128, 256, 2], "layout": "NHWC, (dx, dy) in pixels for the 128x256 grid", "dtype": "float16", "quantization": "none"}
+  ],
+  "target_ms": 5.0,
+  "macs_per_frame": 276488192,
+  "params": 34946,
+  "architecture": "FlowNetS-lite: conv 6->16(k5s2) ->16->32->32->64 (s2) -> 4x ConvTranspose x2 -> conv 8->2",
+  "weights": "trained on synthetic translations (|d| <= 4 px) of DIV2K crops, EPE ~1.5 px; fine-tune on Sintel/KITTI for real motion (see ../../weights/flow.npz)"
+}
