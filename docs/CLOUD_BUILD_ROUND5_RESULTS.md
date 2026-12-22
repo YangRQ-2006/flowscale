@@ -69,3 +69,19 @@ A17 的 `SurfaceControl` 482 个方法里没有名字含 `screenshot` 的，`Scr
 
 - `cfss_offline` 8 帧：sr_ms_avg 1.02–1.16、flow_ms_avg 3.2–5.1、warp_ms_avg 25–42（单趟合并后比第四轮 40–90 降了一半）
 - `tools/gen_seq8`：8 帧 LR 256×256 + HR 512×512 生成正常（每帧平移 -2 HR px）
+
+## 7. 120Hz 锁定（用户要求，设备侧直接完成）
+
+两层：
+
+1. **模块层**（`common/core.sh` 的 `cfss_refresh_restore()` 补丁）：
+   `FORCE_HIGH_REFRESH=1` 时"还原"不再改回 90，而是继续写 120（`cfss_log "high refresh pinned 120Hz"`）。
+   原因：屏息/前台为空时服务会走 `stop_package → refresh_restore`，原逻辑会回到 90；
+   现在全场景（含息屏唤醒、切前台间隙）都保持 120。
+   配套：`data/config.conf` 写 `FORCE_HIGH_REFRESH=1`；`data/state/refresh_orig.env` 为 PEAK=90/MIN=null/MIUI=90（关闭开关时仍能正确还原到 90）。
+2. **系统层**：`settings put system peak_refresh_rate 120`、`system min_refresh_rate 120`、`secure miui_refresh_rate 120`；
+   并 `cmd display set-user-preferred-display-mode 1220 2656 120.0 0`（持久化的用户首选显示模式 = 120Hz 档 modeId 1）。
+
+实测：亮屏后 `dumpsys display` → `modeId 1, renderFrameRate 120.00001`，
+`mDisplayModeSpecs primary=physical:(120,120) render:(0,120)`，`get-user-preferred-display-mode` → `1220 2656 120.0`。
+息屏（Dozing）时系统按 ARR 回落 60，亮屏即回 120 —— 这是系统行为，不是配置丢失。

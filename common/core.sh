@@ -417,6 +417,15 @@ cfss_refresh_restore() {
     case "${PEAK:-}" in ''|null) settings delete system peak_refresh_rate 2>/dev/null ;; *) settings put system peak_refresh_rate "$PEAK" 2>/dev/null ;; esac
     case "${MIN:-}" in ''|null) settings delete system min_refresh_rate 2>/dev/null ;; *) settings put system min_refresh_rate "$MIN" 2>/dev/null ;; esac
     case "${MIUI:-}" in ''|null) ;; *) settings put secure miui_refresh_rate "$MIUI" 2>/dev/null ;; esac
+    # 高刷增强开启时：还原即“回到 120”，不改回原始 90，保证全场景锁定 120Hz
+    if [ "${FORCE_HIGH_REFRESH:-0}" = "1" ]; then
+        settings put system peak_refresh_rate 120 2>/dev/null
+        settings put system min_refresh_rate 120 2>/dev/null
+        settings put secure miui_refresh_rate 120 2>/dev/null
+        rm -f "$_rf"
+        cfss_log "high refresh pinned 120Hz"
+        return 0
+    fi
     rm -f "$_rf"
     cfss_log "high refresh restored"
 }
