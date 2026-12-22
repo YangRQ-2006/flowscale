@@ -140,6 +140,35 @@ cmd_reboot_system() {
     fi
 }
 
+cmd_preset() {
+    _pkg="$1"
+    _mode="$2"
+    case "$_pkg" in ''|*[!A-Za-z0-9._]*|.*) fail "invalid package" ;; esac
+    _pdir=$(cfss_find_plugin_dir "$_pkg" 2>/dev/null) || fail "plugin not found"
+    _file="$_pdir/plugin.conf"
+    [ -f "$_file" ] || fail "plugin.conf missing"
+    case "$_mode" in
+        performance) _down=0.70; _fps=45 ;;
+        balanced) _down=0.80; _fps=60 ;;
+        quality) _down=0.90; _fps=60 ;;
+        *) fail "invalid preset mode" ;;
+    esac
+    set_kv() {
+        _k="$1"; _v="$2"
+        if grep -q "^$_k=" "$_file" 2>/dev/null; then
+            sed -i "s|^$_k=.*|$_k=$_v|" "$_file" || fail "write failed"
+        else
+            printf '\n%s=%s\n' "$_k" "$_v" >> "$_file" || fail "append failed"
+        fi
+    }
+    set_kv TARGET_MODE "$_mode"
+    if [ "$(sed -n 's/^PLUGIN_TYPE=//p' "$_file" | head -1)" != "video" ]; then
+        set_kv BASELINE_DOWNSCALE "$_down"
+        set_kv BASELINE_FPS "$_fps"
+    fi
+    echo "OK=preset $_mode downscale=$_down fps=$_fps"
+}
+
 cmd_videobox_apply() {
     _pkg="$1"
     case "$_pkg" in ''|*[!A-Za-z0-9._]*|.*) fail "invalid package" ;; esac
@@ -200,6 +229,7 @@ cmd_state() {
     echo "OVERRIDE_EXISTING_GAME_MODE=$OVERRIDE_EXISTING_GAME_MODE"
     echo "POLL_INTERVAL=$POLL_INTERVAL"
     echo "VIDEOBOX_PATCH=$VIDEOBOX_PATCH"
+    echo "FORCE_HIGH_REFRESH=$FORCE_HIGH_REFRESH"
     echo "FOREGROUND=$(cfss_fg_pkg)"
     if service_running; then echo "SERVICE_RUNNING=1"; else echo "SERVICE_RUNNING=0"; fi
     _rm=$(sh "$CFSS_MODULE_DIR/tools/reboot.sh" --dry-run 2>/dev/null | sed -n 's/^MODE=//p' | head -1)
@@ -219,6 +249,25 @@ cmd_state() {
     echo "BATTERY_TEMP=$BATTERY_TEMP"
     _rr=$(dumpsys display 2>/dev/null | sed -n 's/.*renderFrameRate \([0-9.]*\).*/\1/p' | head -1)
     echo "REFRESH_RATE=${_rr:-0}"
+    # 功耗/频率指标
+    _cur=$(cat /sys/class/power_supply/battery/current_now 2>/dev/null)
+    _volt=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)
+    _bat_status=$(dumpsys battery 2>/dev/null | sed -n 's/^[ \t]*status: \([0-9]*\).*/\1/p' | head -1)
+    _pwr=0
+    case "${_cur:-}" in ''|*[!0-9-]*) _cur=0 ;; esac
+    case "${_volt:-}" in ''|*[!0-9]*) _volt=0 ;; esac
+    abs_cur=${_cur#-}
+    _pwr=$((abs_cur / 1000 * _volt / 1000000))
+    [ "$_volt" -gt 10000000 ] && _pwr=$((abs_cur / 1000 * _volt / 10000000))
+    echo "BATTERY_CURRENT_MA=$((abs_cur / 1000))"
+    echo "BATTERY_POWER_MW=$_pwr"
+    echo "BATTERY_CHARGING=$([ "${_bat_status:-1}" = "2" ] && echo 1 || echo 0)"
+    _gclk=$(cat /sys/class/kgsl/kgsl-3d0/gpuclk 2>/dev/null)
+    case "${_gclk:-}" in ''|*[!0-9]*) _gclk=0 ;; esac
+    echo "GPU_FREQ_MHZ=$((_gclk / 1000000))"
+    _gbusy=$(awk '{if ($1+$2>0) printf "%d", $1*100/($1+$2); else printf "0"}' /sys/class/kgsl/kgsl-3d0/gpubusy 2>/dev/null)
+    [ -n "$_gbusy" ] || _gbusy=0
+    echo "GPU_BUSY=$_gbusy"
     emit_plugins
     emit_backends
     emit_daemons
@@ -228,7 +277,7 @@ cmd_set_global() {
     _k="$1"
     _v="$2"
     case "$_k" in
-        ENABLE_BASELINE|ENABLE_BACKENDS|ALLOW_INJECTION|OVERRIDE_EXISTING_GAME_MODE|VIDEOBOX_PATCH)
+        ENABLE_BASELINE|ENABLE_BACKENDS|ALLOW_INJECTION|OVERRIDE_EXISTING_GAME_MODE|VIDEOBOX_PATCH|FORCE_HIGH_REFRESH)
             case "$_v" in 0|1) ;; *) fail "invalid $_k value" ;; esac
             ;;
         POLL_INTERVAL)
@@ -246,6 +295,7 @@ cmd_set_global() {
         OVERRIDE_EXISTING_GAME_MODE) OVERRIDE_EXISTING_GAME_MODE="$_v" ;;
         POLL_INTERVAL) POLL_INTERVAL="$_v" ;;
         VIDEOBOX_PATCH) VIDEOBOX_PATCH="$_v" ;;
+        FORCE_HIGH_REFRESH) FORCE_HIGH_REFRESH="$_v" ;;
     esac
     {
         echo "# FlowScale 全局配置（由 WebUI 或手动编辑，修改后下一轮轮询生效）"
@@ -255,6 +305,7 @@ cmd_set_global() {
         echo "OVERRIDE_EXISTING_GAME_MODE=$OVERRIDE_EXISTING_GAME_MODE"
         echo "POLL_INTERVAL=$POLL_INTERVAL"
         echo "VIDEOBOX_PATCH=$VIDEOBOX_PATCH"
+        echo "FORCE_HIGH_REFRESH=$FORCE_HIGH_REFRESH"
     } > "$CFSS_CONFIG.tmp" && mv "$CFSS_CONFIG.tmp" "$CFSS_CONFIG"
     echo "OK=$_k=$_v"
 }
@@ -454,6 +505,7 @@ case "$1" in
     logs) cmd_logs "$2" ;;
     probe-npu) cmd_probe_npu ;;
     bench) cmd_bench ;;
+    preset) cmd_preset "$2" "$3" ;;
     videobox-apply) cmd_videobox_apply "$2" ;;
     videobox-revert) cmd_videobox_revert ;;
     reboot-system) cmd_reboot_system ;;

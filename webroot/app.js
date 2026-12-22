@@ -468,6 +468,9 @@
     html += '<div class="row"><div class="row-main"><div class="row-title">目标档位</div><div class="row-sub">后端读取的画质/性能偏好</div></div></div>';
     html += '<div class="card-pad" style="padding-top:0">' +
       segHtml('plugin-seg', 'data-pkg="' + esc(pkg) + '" data-key="TARGET_MODE"', MODE_OPTS, p.TARGET_MODE) + '</div>';
+    html += '<div class="row"><div class="row-main"><div class="row-title">应用档位预设</div>' +
+      '<div class="row-sub">按目标档位写入降采样/帧率：性能 0.70×/45 · 均衡 0.80×/60 · 画质 0.90×/60</div></div>' +
+      '<button type="button" class="btn secondary small" data-action="apply-preset" data-pkg="' + esc(pkg) + '">应用预设</button></div>';
     html += '<div class="row"><div class="row-main"><div class="row-title">光线追踪</div><div class="row-sub">仅屏幕空间近似，不能对标桌面 RTX</div></div>' +
       selectHtml('plugin-select', 'data-pkg="' + esc(pkg) + '" data-key="RAY_TRACING_MODE"', RT_OPTS, p.RAY_TRACING_MODE) + '</div>';
     html += '<div class="row"><div class="row-main"><div class="row-title">反作弊注入</div><div class="row-sub">声明 hook/注入游戏的后端会被拦截</div></div>' +
@@ -527,6 +530,8 @@
       switchHtml('global-toggle', 'data-key="OVERRIDE_EXISTING_GAME_MODE"', st.OVERRIDE_EXISTING_GAME_MODE === '1', false) + '</div>';
     html += '<div class="row"><div class="row-main"><div class="row-title">系统视频增强白名单</div><div class="row-sub">启用视频插件时自动把应用加入 HyperOS VPP 白名单（可随时还原）</div></div>' +
       switchHtml('global-toggle', 'data-key="VIDEOBOX_PATCH"', st.VIDEOBOX_PATCH === '1', false) + '</div>';
+    html += '<div class="row"><div class="row-main"><div class="row-title">高刷增强（120Hz）</div><div class="row-sub">插件前台时临时切到 120Hz，退出/关闭时还原原设置</div></div>' +
+      switchHtml('global-toggle', 'data-key="FORCE_HIGH_REFRESH"', st.FORCE_HIGH_REFRESH === '1', false) + '</div>';
     html += '<div class="row"><div class="row-main"><div class="row-title">前台轮询间隔</div><div class="row-sub">1–30 秒</div></div>' +
       stepperHtml('global-step', 'data-key="POLL_INTERVAL"', st.POLL_INTERVAL, 1, 30, 's') + '</div>';
     html += '</div>';
@@ -546,7 +551,9 @@
     html += '<div class="row"><div class="row-main"><div class="row-title">温度</div>' +
       '<div class="row-sub">皮肤 ' + esc(st.SKIN_TEMP || '?') + '°C · CPU ' + esc(st.CPU_TEMP || '?') + '°C · GPU ' + esc(st.GPU_TEMP || '?') + '°C · NPU ' + esc(st.NPU_TEMP || '?') + '°C · 电池 ' + esc(st.BATTERY_TEMP || '?') + '°C</div></div>' +
       '<span class="badge ' + tClass + '">' + esc(tLabel) + '</span></div>';
-    html += '<div class="row"><div class="row-main"><div class="row-title">屏幕刷新率</div><div class="row-sub">当前 ' + esc(st.REFRESH_RATE || '?') + ' Hz</div></div></div>';
+    html += '<div class="row"><div class="row-main"><div class="row-title">屏幕刷新率</div><div class="row-sub">当前 ' + esc(st.REFRESH_RATE || '?') + ' Hz' + (st.FORCE_HIGH_REFRESH === '1' ? ' · 高刷增强已开启' : '') + '</div></div></div>';
+    html += '<div class="row"><div class="row-main"><div class="row-title">功耗 / GPU</div>' +
+      '<div class="row-sub">电池 ' + esc(st.BATTERY_POWER_MW || '?') + ' mW（' + esc(st.BATTERY_CURRENT_MA || '?') + ' mA' + (st.BATTERY_CHARGING === '1' ? '，充电中' : '') + '） · GPU ' + esc(st.GPU_FREQ_MHZ || '?') + ' MHz · 占用 ' + esc(st.GPU_BUSY || '?') + '%</div></div></div>';
     html += '</div>';
 
     html += '<div class="section-title">后端</div>';
@@ -775,6 +782,16 @@
       busyRun(function () {
         return api('collect ' + shq(pkg)).then(function (r) {
           showSheet('截图采集', r.out || r.err || '无输出');
+        });
+      });
+    } else if (action === 'apply-preset') {
+      busyRun(function () {
+        var plugin = findPlugin(pkg) || {};
+        var mode = plugin.TARGET_MODE || 'balanced';
+        return api('preset ' + shq(pkg) + ' ' + shq(mode)).then(function (r) {
+          if (!r.ok) { showSheet('应用预设失败', r.out || r.err || '未知错误'); return; }
+          toast('已应用 ' + mode + ' 预设');
+          reload();
         });
       });
     } else if (action === 'open-add') {

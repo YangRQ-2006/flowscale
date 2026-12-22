@@ -7,7 +7,7 @@ English | [简体中文](README.md)
 FlowScale is a multi-OS, plugin-driven graphics enhancement module for rooted Android devices. It is designed around a simple idea: use the phone's **Hexagon NPU** for optical flow and lightweight neural super resolution, while keeping system integration safe, reversible, and extensible through per-app plugins and replaceable backends.
 
 <p>
-  <img alt="Version" src="https://img.shields.io/badge/version-0.0.3-blue.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.0.4-blue.svg">
   <img alt="Platform" src="https://img.shields.io/badge/Android-10%2B-3DDC84.svg?logo=android&logoColor=white">
   <img alt="Root" src="https://img.shields.io/badge/root-KernelSU%20%7C%20Magisk-orange.svg">
   <img alt="NPU" src="https://img.shields.io/badge/NPU-Snapdragon%20HTP%20v81-8957e5.svg">
@@ -15,7 +15,7 @@ FlowScale is a multi-OS, plugin-driven graphics enhancement module for rooted An
 </p>
 
 > [!IMPORTANT]
-> **Project status: early development (v0.0.3).**
+> **Project status: early development (v0.0.4).**
 > The QNN/HTP inference backend and the offline `Flow -> warp/blend -> SR` pipeline are verified on a Snapdragon 8 Elite Gen 5 device. The system-level frame capture / overlay presentation pipeline is **not wired yet**, so FlowScale does not change on-screen video or game rendering at this moment. The built-in GameManager downscale baseline is functional today. See [Roadmap](#roadmap).
 
 ---
@@ -123,7 +123,7 @@ Design notes: [`docs/P2_CAPTURE_OVERLAY_DESIGN.md`](docs/P2_CAPTURE_OVERLAY_DESI
 - Temporary KernelSU root, bootloader locked
 - HTP v81 runtime with v79 fallback models
 
-### Measured performance (v0.0.3)
+### Measured performance (v0.0.4)
 
 | Stage | Result | Notes |
 |---|---:|---|
@@ -428,3 +428,12 @@ Game plugins default to `ADAPTIVE_ENABLED=1`. Each poll reads `dumpsys thermalse
 WebUI shows the toggle and current level on the game detail page, plus live temperatures and refresh rate on the Status tab.
 
 See [`docs/DLSS_ROADMAP.md`](docs/DLSS_ROADMAP.md) for the full DLSS-on-mobile capability analysis and roadmap.
+
+---
+
+## High-refresh boost, mode presets and power monitoring
+
+- **High refresh (120Hz)**: with `FORCE_HIGH_REFRESH=1`, the module temporarily sets `peak_refresh_rate` / `miui_refresh_rate` / `min_refresh_rate` to 120 while a plugin app is foreground and restores the originals on exit/disable/uninstall (saved to `data/state/refresh_orig.env`). Verified 90Hz -> 120Hz on the test device.
+- **Mode presets**: the game detail page's "Apply preset" writes the GameManager baseline from `TARGET_MODE`: performance `0.70×/45`, balanced `0.80×/60`, quality `0.90×/60`. CLI: `webui_api.sh preset <pkg> <mode>`.
+- **Thermal L2 backend pause**: at adaptive level L2 (skin ≥50°C / battery ≥45°C / thermal ≥3) NPU/GPU backends are paused and only downscale remains; they restart when temperature returns to L0/L1.
+- **Power/frequency metrics**: State tab and `webui_api.sh state` expose `BATTERY_POWER_MW`, `BATTERY_CURRENT_MA`, `BATTERY_CHARGING`, `GPU_FREQ_MHZ`, `GPU_BUSY`, `REFRESH_RATE`, `THERMAL_STATUS` and temperatures.

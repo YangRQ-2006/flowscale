@@ -2,7 +2,7 @@
 # CFSS Universal core library
 # 安全边界：只写 /data/adb/modules/cfss_universal/data 与模块自身目录；不触碰 /system /vendor /boot /props。
 
-CFSS_VERSION="0.0.3"
+CFSS_VERSION="0.0.4"
 CFSS_DATA="${CFSS_DATA:-/data/adb/modules/cfss_universal/data}"
 CFSS_LOG_DIR="$CFSS_DATA/log"
 CFSS_STATE_DIR="$CFSS_DATA/state"
@@ -42,6 +42,7 @@ cfss_load_config() {
     OVERRIDE_EXISTING_GAME_MODE=0
     POLL_INTERVAL=3
     VIDEOBOX_PATCH=1
+    FORCE_HIGH_REFRESH=0
     [ -f "$CFSS_CONFIG" ] && . "$CFSS_CONFIG"
     case "$POLL_INTERVAL" in
         ''|*[!0-9]*) POLL_INTERVAL=3 ;;
@@ -375,6 +376,41 @@ cfss_apply_backends() {
     done
 }
 
+cfss_refresh_enable() {
+    [ "$FORCE_HIGH_REFRESH" = "1" ] || return 0
+    _rf="$CFSS_STATE_DIR/refresh_orig.env"
+    if [ ! -f "$_rf" ]; then
+        {
+            echo "PEAK=$(settings get system peak_refresh_rate 2>/dev/null)"
+            echo "MIN=$(settings get system min_refresh_rate 2>/dev/null)"
+            echo "MIUI=$(settings get secure miui_refresh_rate 2>/dev/null)"
+        } > "$_rf"
+    fi
+    settings put system peak_refresh_rate 120 2>/dev/null
+    settings put secure miui_refresh_rate 120 2>/dev/null
+    settings put system min_refresh_rate 120 2>/dev/null
+    cfss_log "high refresh enabled (120Hz) for foreground"
+}
+
+cfss_refresh_restore() {
+    _rf="$CFSS_STATE_DIR/refresh_orig.env"
+    [ -f "$_rf" ] || return 0
+    PEAK=""; MIN=""; MIUI=""
+    . "$_rf"
+    case "${PEAK:-}" in ''|null) settings delete system peak_refresh_rate 2>/dev/null ;; *) settings put system peak_refresh_rate "$PEAK" 2>/dev/null ;; esac
+    case "${MIN:-}" in ''|null) settings delete system min_refresh_rate 2>/dev/null ;; *) settings put system min_refresh_rate "$MIN" 2>/dev/null ;; esac
+    case "${MIUI:-}" in ''|null) ;; *) settings put secure miui_refresh_rate "$MIUI" 2>/dev/null ;; esac
+    rm -f "$_rf"
+    cfss_log "high refresh restored"
+}
+
+cfss_adaptive_level_now() {
+    _lvl=0
+    _af=$(cfss_adaptive_level_file "$1")
+    [ -f "$_af" ] && _lvl=$(cat "$_af" 2>/dev/null)
+    case "$_lvl" in 0|1|2) echo "$_lvl" ;; *) echo 0 ;; esac
+}
+
 cfss_apply_package() {
     _pkg="$1"
     _pdir="$2"
@@ -384,6 +420,7 @@ cfss_apply_package() {
         cfss_stop_package "$_pkg"
         return 0
     fi
+    cfss_refresh_enable
     if [ "$PLUGIN_TYPE" = "video" ]; then
         # 视频应用不使用 GameManager 降采样基线；若之前残留则还原
         FEATURE_BASELINE=0
@@ -399,7 +436,32 @@ cfss_apply_package() {
     else
         cfss_apply_baseline "$_pkg"
     fi
+    # 温控档 L2：暂停 NPU/GPU 增强后端，只保留 GameManager 降采样，进一步压低功耗
+    if [ "$PLUGIN_TYPE" = "game" ] && [ "$ADAPTIVE_ENABLED" = "1" ]; then
+        _lvl=$(cfss_adaptive_level_now "$_pkg")
+        if [ "$_lvl" -ge 2 ] && { [ "$FEATURE_SUPERRES" = "1" ] || [ "$FEATURE_FRAMEGEN" = "1" ] || [ "$RAY_TRACING_MODE" != "off" ]; }; then
+            if [ -f "$CFSS_STATE_DIR/$_pkg.backends" ]; then
+                cfss_stop_backends_only "$_pkg"
+                cfss_log "thermal L2: backends paused for $_pkg"
+            fi
+            return 0
+        fi
+    fi
     cfss_apply_backends "$_pkg" "$_pdir"
+}
+
+cfss_stop_backends_only() {
+    _pkg="$1"
+    [ -f "$CFSS_STATE_DIR/$_pkg.backends" ] || return 0
+    while IFS= read -r _be_id; do
+        [ -n "$_be_id" ] || continue
+        _be="$CFSS_MODULE_DIR/backends/$_be_id/backend.sh"
+        if [ -f "$_be" ]; then
+            CFSS_PACKAGE="$_pkg" CFSS_RUNTIME_DIR="$CFSS_RUNTIME_ROOT/$_pkg/$_be_id" \
+            sh "$_be" stop "$_pkg" >> "$CFSS_LOG_DIR/backend-$_be_id.log" 2>&1
+        fi
+    done < "$CFSS_STATE_DIR/$_pkg.backends"
+    rm -f "$CFSS_STATE_DIR/$_pkg.backends"
 }
 
 cfss_stop_package() {
@@ -416,6 +478,7 @@ cfss_stop_package() {
         rm -f "$CFSS_STATE_DIR/$_pkg.backends"
     fi
     cfss_revert_baseline "$_pkg"
+    cfss_refresh_restore
 }
 
 cfss_cleanup_stale() {
@@ -438,6 +501,7 @@ cfss_stop_all() {
         _p=${_p%.backends}
         cfss_stop_package "$_p"
     done
+    cfss_refresh_restore
 }
 
 cfss_uninstall() {
@@ -530,11 +594,11 @@ core_main() {
                     cfss_apply_package "$CURRENT_PKG" "$_pdir"
                     LAST_SIG="$_sig"
                 elif [ "$PLUGIN_TYPE" = "game" ] && [ "$PLUGIN_ENABLED" = "1" ] && [ "$FEATURE_BASELINE" = "1" ] && [ "$ADAPTIVE_ENABLED" = "1" ] && [ "$ENABLE_BASELINE" = "1" ]; then
-                    # 温控自适应：每轮检查温度档位；档位变化时重设 GameManager 降采样/帧率
+                    # 温控自适应：每轮检查温度档位；档位变化时重设 GameManager 降采样/帧率并联动后端
                     cfss_adaptive_update "$CURRENT_PKG"
                     if [ $? -eq 0 ]; then
                         rm -f "$CFSS_STATE_DIR/$CURRENT_PKG.baseline_sig"
-                        cfss_apply_baseline "$CURRENT_PKG"
+                        cfss_apply_package "$CURRENT_PKG" "$_pdir"
                     fi
                 fi
             fi
