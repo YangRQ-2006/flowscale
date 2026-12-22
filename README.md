@@ -7,7 +7,7 @@
 FlowScale 是一个面向已 root Android 设备的多 OS、插件化图形增强模块。核心理念很简单：把光流估计和轻量神经超分交给手机 **Hexagon NPU**，同时把系统集成做得安全、可回滚、可按应用扩展。
 
 <p>
-  <img alt="Version" src="https://img.shields.io/badge/version-0.0.5-blue.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.0.6-blue.svg">
   <img alt="Platform" src="https://img.shields.io/badge/Android-10%2B-3DDC84.svg?logo=android&logoColor=white">
   <img alt="Root" src="https://img.shields.io/badge/root-KernelSU%20%7C%20Magisk-orange.svg">
   <img alt="NPU" src="https://img.shields.io/badge/NPU-Snapdragon%20HTP%20v81-8957e5.svg">
@@ -15,7 +15,7 @@ FlowScale 是一个面向已 root Android 设备的多 OS、插件化图形增�
 </p>
 
 > [!IMPORTANT]
-> **项目状态：早期开发（v0.0.5）。**
+> **项目状态：早期开发（v0.0.6）。**
 > QNN/HTP 推理后端和离线 `Flow -> warp/blend -> SR` 管线已在骁龙 8 Elite Gen 5 设备上验证通过；系统层采集/覆盖层回显管线**尚未接入**，因此目前不会改变屏幕上的视频或游戏画面。当前可用的功能是系统 GameManager 降采样基线。路线图见 [Roadmap](#roadmap)。
 
 ---
@@ -123,7 +123,7 @@ App / Game ──► SurfaceFlinger ──► 系统层镜像采集
 - 临时 KernelSU root，BL 锁定
 - HTP v81 运行库，v79 兼容模型
 
-### 实测性能（v0.0.5）
+### 实测性能（v0.0.6）
 
 | 阶段 | 结果 | 说明 |
 |---|---:|---|
@@ -429,9 +429,23 @@ WebUI 游戏详情页可开关“温控自适应”并查看当前档位；状�
 
 ---
 
-## v0.0.5：温度趋势、一键低功耗、档位联动
+## v0.0.6：温度趋势、一键低功耗、档位联动
 
 - **温度历史**：后台每次轮询记录 `timestamp skin cpu gpu npu batt thermal_status` 到 `data/thermal_history.log`（保留约 120–200 行）；状态页显示最近 10 次皮肤温度趋势条。
 - **一键低功耗**：设置页「一键低功耗」把除原神默认插件外的游戏插件切到性能预设（0.70×/45、TARGET_MODE=performance），并备份原配置；「恢复」还原备份。
 - **目标档位联动**：游戏插件详情页切换「目标档位」时，会同步把降采样/帧率写成对应预设（性能 0.70×/45、均衡 0.80×/60、画质 0.90×/60）。
 - **CLI**：`webui_api.sh history`、`webui_api.sh history-clear`、`webui_api.sh low-power on|off`。
+
+---
+
+## 第三轮云端产物（v0.0.6）
+
+已接入并验证：
+
+- **`qnn_runner`**：`perf_profile`（HTP 功耗档）、静止跳过（`flowdiff`、`flow ... <threshold>`）、`--in-fd/--out-fd`、socket `perf <profile>`、`stats` 扩展；设备 `probe` 显示 `htp ext OK perf_profile=balanced soc_model=87`
+- **NPU 档位联动**：`backend.sh` 根据插件 `TARGET_MODE` / 温控档自动选择 HTP 档：`performance`→`balanced`、`quality`→`sustained_high_performance`、温控 L1→`balanced`、温控 L2→`power_saver`；可用 `CFSS_HTP_PERF_PROFILE` 强制覆盖
+- **`cfss_gpu`**：EGL pbuffer + GLES3 `warp_blend` / `hud_mask` / `sr_lite` 离线合成可运行（本机约 1.8–2.0ms mid、3.7ms sr_lite/512×512）
+- **`cfss_capture.jar`**：已编译，但在 Android 17 `app_process` 下 `DisplayManagerGlobal.getDisplay [int]` 签名变化导致 `NoSuchMethodException`，已在 `for_cloud/README_第三轮产物修复说明.md` 记录待云端修正
+- **`cfss_offline` 多帧 CFTSR-lite**：设备上 `ch==1` 分支调用 3 通道 `sample_bilinear()` 越界导致 SIGSEGV，已定位并修复（新增 `sample_bilinear1()`），修复源码在 `backends/qcom_npu/pipeline/cfss_offline.c` 与 `for_cloud/cfss_offline_fixed.c`，待云端重编
+- 后端热切换修复：配置变化重新应用时先停旧 `qnn_runner`，避免重复守护进程
+- WebUI 状态页显示当前后端 HTP 档（如 `HTP 档 balanced`）

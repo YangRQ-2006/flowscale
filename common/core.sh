@@ -2,7 +2,7 @@
 # CFSS Universal core library
 # 安全边界：只写 /data/adb/modules/cfss_universal/data 与模块自身目录；不触碰 /system /vendor /boot /props。
 
-CFSS_VERSION="0.0.5"
+CFSS_VERSION="0.0.6"
 CFSS_DATA="${CFSS_DATA:-/data/adb/modules/cfss_universal/data}"
 CFSS_LOG_DIR="$CFSS_DATA/log"
 CFSS_STATE_DIR="$CFSS_DATA/state"
@@ -336,7 +336,8 @@ cfss_apply_backends() {
     _rt="$CFSS_RUNTIME_ROOT/$_pkg"
     mkdir -p "$_rt"
     cfss_write_context "$_rt" "$_pdir"
-    [ -f "$CFSS_STATE_DIR/$_pkg.backends" ] && rm -f "$CFSS_STATE_DIR/$_pkg.backends"
+    # 重新应用（配置热变更/档位切换）时先停掉旧后端，避免残留多个守护进程
+    cfss_stop_backends_only "$_pkg"
 
     [ "$ENABLE_BACKENDS" = "1" ] || return 0
 

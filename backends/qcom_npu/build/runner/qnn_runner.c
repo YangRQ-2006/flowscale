@@ -29,8 +29,13 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <math.h>
+#include <poll.h>
+#include <dirent.h>
+#include <strings.h>
 
 #include "QnnInterface.h"
+#include "QnnDevice.h"
 #include "QnnTypes.h"
 #include "QnnLog.h"
 #include "System/QnnSystemInterface.h"
@@ -46,6 +51,12 @@ typedef struct {
   const char* scale;      /* 1.5 | 2 */
   const char* tile;       /* WxH */
   const char* ipc;
+  const char* perf_profile;   /* HTP perf_profile (default env CFSS_HTP_PERF_PROFILE or "balanced") */
+  const char* static_threshold; /* MAD threshold for static-frame skip (0 = off) */
+  const char* soc_model;      /* HTP soc id for extensions device config (default 87 = SM8850) */
+  int perf_auto;              /* idle + thermal auto profile policy */
+  int in_fd;                  /* -1 = use --input file */
+  int out_fd;                 /* -1 = use --output file */
   int repeat;
   int out_fp32;
   int in_nchw;
@@ -62,6 +73,12 @@ static opts_t g_opt = {
     .scale = "2",
     .tile = "256x256",
     .ipc = NULL,
+    .perf_profile = NULL,
+    .static_threshold = NULL,
+    .soc_model = NULL,
+    .perf_auto = 0,
+    .in_fd = -1,
+    .out_fd = -1,
     .repeat = 1,
     .out_fp32 = 1,
     .in_nchw = 0,
@@ -242,6 +259,119 @@ static float f16_to_f32(uint16_t h) {
   return f;
 }
 
+/* ------------------------------------------------- HTP backend extensions */
+/* perf_profile is only honored by libQnnHtpNetRunExtensions.so, which exposes a
+ * C++ (libc++) IBackend interface. libhtpextshim.so (built with NDK clang++,
+ * libc++) wraps it into the 4 extern "C" entry points below; we dlopen it at
+ * runtime and fall back to plain deviceCreate(NULL) when unavailable. */
+typedef void* (*htp_ext_open_fn)(const char*, void*, const char*, void*, int);
+typedef void* (*htp_ext_devcfg_fn)(void*, uint32_t, uint32_t*);
+typedef void (*htp_ext_after_dev_fn)(void*);
+typedef void (*htp_ext_close_fn)(void*);
+
+static void* g_shim_lib = NULL;
+static void* g_ext = NULL;
+static htp_ext_open_fn p_ext_open = NULL;
+static htp_ext_devcfg_fn p_ext_devcfg = NULL;
+static htp_ext_after_dev_fn p_ext_after_dev = NULL;
+static htp_ext_close_fn p_ext_close = NULL;
+
+static char g_perf_profile[32] = "balanced";
+static int g_soc_model = 87;
+static double g_static_threshold = 0.0;
+static int g_perf_auto = 0;
+
+static const char* const k_perf_profiles[] = {
+    "burst", "balanced", "sustained_high_performance", "high_performance",
+    "power_saver", "low_power_saver", "high_power_saver", "extreme_power_saver", NULL};
+
+static const char* default_lib_dir(void);
+static const char* runtime_dir(void);
+
+static int profile_valid(const char* p) {
+  if (!p) return 0;
+  for (int i = 0; k_perf_profiles[i]; i++)
+    if (!strcmp(p, k_perf_profiles[i])) return 1;
+  return 0;
+}
+
+static const char* exe_dir(void) {
+  static char buf[512];
+  static int done = 0;
+  if (done) return buf;
+  ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0) { snprintf(buf, sizeof(buf), "."); done = 1; return buf; }
+  buf[n] = 0;
+  char* slash = strrchr(buf, '/');
+  if (slash) *slash = 0; else snprintf(buf, sizeof(buf), ".");
+  done = 1;
+  return buf;
+}
+
+static int ext_load(void) {
+  if (g_ext) return 0;
+  if (!g_shim_lib) {
+    char cand[600];
+    const char* sp = getenv("CFSS_HTPEXT_SHIM");
+    if (!sp || !*sp) {
+      snprintf(cand, sizeof(cand), "%s/libhtpextshim.so", exe_dir());
+      sp = cand;
+    }
+    g_shim_lib = dlopen(sp, RTLD_NOW | RTLD_LOCAL);
+    if (!g_shim_lib) {
+      snprintf(cand, sizeof(cand), "%s/runtime/libhtpextshim.so", exe_dir());
+      g_shim_lib = dlopen(cand, RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!g_shim_lib) {
+      char* p2 = path_join(default_lib_dir(), "libhtpextshim.so");
+      g_shim_lib = dlopen(p2, RTLD_NOW | RTLD_LOCAL);
+      if (!g_shim_lib) LOGW("ext shim libhtpextshim.so not loaded (%s); perf_profile not applied", dlerror());
+      free(p2);
+      if (!g_shim_lib) return -1;
+    }
+    p_ext_open = (htp_ext_open_fn)dlsym(g_shim_lib, "htp_ext_open");
+    p_ext_devcfg = (htp_ext_devcfg_fn)dlsym(g_shim_lib, "htp_ext_device_configs");
+    p_ext_after_dev = (htp_ext_after_dev_fn)dlsym(g_shim_lib, "htp_ext_after_device");
+    p_ext_close = (htp_ext_close_fn)dlsym(g_shim_lib, "htp_ext_close");
+    if (!p_ext_open || !p_ext_devcfg || !p_ext_after_dev || !p_ext_close) {
+      LOGE("ext shim symbols missing");
+      g_shim_lib = NULL;
+      return -1;
+    }
+  }
+  char* ext_so = path_join(default_lib_dir(), "libQnnHtpNetRunExtensions.so");
+  if (access(ext_so, R_OK) != 0) {
+    LOGW("ext: %s not found; perf_profile not applied", ext_so);
+    free(ext_so);
+    return -1;
+  }
+  char json_path[600], body[256];
+  const char* rt = runtime_dir();
+  mkdir(rt, 0775);
+  snprintf(json_path, sizeof(json_path), "%s/htp_ext_%s.json", rt, g_perf_profile);
+  int blen = snprintf(body, sizeof(body),
+                      "{\"devices\":[{\"cores\":[{\"perf_profile\":\"%s\"}]}]}", g_perf_profile);
+  if (write_file(json_path, body, (size_t)blen) != 0) {
+    LOGE("ext: cannot write %s", json_path);
+    free(ext_so);
+    return -1;
+  }
+  int lvl = g_opt.log_level >= 2 ? 4 : 2;
+  g_ext = p_ext_open(ext_so, g_htp_lib, json_path, (void*)qnn_log_cb, lvl);
+  free(ext_so);
+  if (!g_ext) {
+    LOGE("ext: loadConfig(%s) failed (perf_profile=%s)", json_path, g_perf_profile);
+    return -1;
+  }
+  LOGI("ext: loaded %s perf_profile=%s", json_path, g_perf_profile);
+  return 0;
+}
+
+static void ext_unload(void) {
+  if (g_ext && p_ext_close) p_ext_close(g_ext);
+  g_ext = NULL;
+}
+
 /* ---------------------------------------------------- context + execution */
 typedef struct {
   Qnn_BackendHandle_t backend;
@@ -357,7 +487,17 @@ static int session_open(session_t* s, const char* ctx_path, const char* graph_na
     return -1;
   }
   if (api.deviceCreate) {
-    Qnn_ErrorHandle_t rc = api.deviceCreate(s->log, NULL, &s->device);
+    Qnn_ErrorHandle_t rc;
+    QnnDevice_Config_t** cfgs = NULL;
+    uint32_t ncfg = 0;
+    if (g_ext && p_ext_devcfg) cfgs = (QnnDevice_Config_t**)p_ext_devcfg(g_ext, (uint32_t)g_soc_model, &ncfg);
+    if (cfgs && ncfg > 0) {
+      rc = api.deviceCreate(s->log, (const QnnDevice_Config_t**)cfgs, &s->device);
+      if (p_ext_after_dev) p_ext_after_dev(g_ext);
+      LOGI("deviceCreate with %u ext config(s) (perf_profile=%s) rc=0x%llx", ncfg, g_perf_profile, (unsigned long long)rc);
+    } else {
+      rc = api.deviceCreate(s->log, NULL, &s->device);
+    }
     if (rc != QNN_SUCCESS && rc != QNN_DEVICE_ERROR_UNSUPPORTED_FEATURE) {
       LOGW("deviceCreate rc=0x%llx (continuing)", (unsigned long long)rc);
       s->device = NULL;
@@ -473,24 +613,59 @@ static int fill_input(session_t* s, const uint8_t* raw, size_t raw_size) {
   return 0;
 }
 
-static int dump_output(session_t* s, const char* out_path, int as_fp32) {
+static int write_all(int fd, const void* buf, size_t n) {
+  const uint8_t* p = (const uint8_t*)buf;
+  size_t off = 0;
+  while (off < n) {
+    ssize_t w = write(fd, p + off, n - off);
+    if (w < 0) { if (errno == EINTR) continue; return -1; }
+    off += (size_t)w;
+  }
+  return 0;
+}
+
+static int read_fd_all(int fd, uint8_t** buf, size_t* size) {
+  size_t cap = 1u << 20, len = 0;
+  uint8_t* b = (uint8_t*)malloc(cap);
+  if (!b) return -1;
+  for (;;) {
+    if (len == cap) { cap *= 2; b = (uint8_t*)realloc(b, cap); if (!b) return -1; }
+    ssize_t r = read(fd, b + len, cap - len);
+    if (r < 0) { if (errno == EINTR) continue; free(b); return -1; }
+    if (r == 0) break;
+    len += (size_t)r;
+  }
+  *buf = b; *size = len;
+  return 0;
+}
+
+/* write output tensor to an fd (0 allocation of the file path) */
+static int dump_output_fd(session_t* s, int fd, int as_fp32) {
   Qnn_Tensor_t* t = &s->outputs[0];
   Qnn_DataType_t dt = t->version == QNN_TENSOR_VERSION_1 ? t->v1.dataType : t->v2.dataType;
   size_t n = tensor_elements(t);
   void* src = t->version == QNN_TENSOR_VERSION_1 ? t->v1.clientBuf.data : t->v2.clientBuf.data;
-  if (!out_path) return 0;
-  if (dt == QNN_DATATYPE_FLOAT_32) return write_file(out_path, src, n * 4);
+  if (dt == QNN_DATATYPE_FLOAT_32) return write_all(fd, src, n * 4);
   if (dt == QNN_DATATYPE_FLOAT_16 && as_fp32) {
     float* tmp = (float*)malloc(n * 4);
     const uint16_t* h = (const uint16_t*)src;
     for (size_t i = 0; i < n; i++) tmp[i] = f16_to_f32(h[i]);
-    int rc = write_file(out_path, tmp, n * 4);
+    int rc = write_all(fd, tmp, n * 4);
     free(tmp);
     return rc;
   }
-  if (dt == QNN_DATATYPE_FLOAT_16) return write_file(out_path, src, n * 2);
-  if (dt == QNN_DATATYPE_UFIXED_POINT_8 || dt == QNN_DATATYPE_UINT_8) return write_file(out_path, src, n);
+  if (dt == QNN_DATATYPE_FLOAT_16) return write_all(fd, src, n * 2);
+  if (dt == QNN_DATATYPE_UFIXED_POINT_8 || dt == QNN_DATATYPE_UINT_8) return write_all(fd, src, n);
   return -1;
+}
+
+static int dump_output(session_t* s, const char* out_path, int as_fp32) {
+  if (!out_path) return 0;
+  int fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) { LOGE("cannot open %s: %s", out_path, strerror(errno)); return -1; }
+  int rc = dump_output_fd(s, fd, as_fp32);
+  close(fd);
+  return rc;
 }
 
 /* --------------------------------------------------------------- commands */
@@ -515,6 +690,9 @@ static int cmd_probe(const char* package) {
   int rc = 0;
   if (load_qnn(default_lib_dir()) != 0) { printf("probe: FAIL (qnn libs)\n"); return 1; }
   printf("probe: qnn libs OK (%s)\n", default_lib_dir());
+  mkdir(runtime_dir(), 0775);
+  int ext_rc = ext_load();
+  printf("probe: htp ext %s perf_profile=%s soc_model=%d\n", ext_rc == 0 ? "OK" : "NOT-APPLIED", g_perf_profile, g_soc_model);
   if (g_opt.models_dir) {
     char* p = path_join(g_opt.models_dir, "sr_x2.bin");
     struct stat st;
@@ -540,11 +718,15 @@ static int cmd_probe(const char* package) {
 
 static int cmd_run(void) {
   if (load_qnn(default_lib_dir()) != 0) return 1;
-  if (!g_opt.model || !g_opt.input) { LOGE("run needs --model and --input"); return 1; }
+  if (!g_opt.model || (!g_opt.input && g_opt.in_fd < 0)) { LOGE("run needs --model and --input (or --in-fd)"); return 1; }
+  mkdir(runtime_dir(), 0775);
+  ext_load();
   char* ctx = (g_opt.model[0] == '/') ? strdup(g_opt.model) : path_join(g_opt.models_dir, g_opt.model);
 
   uint8_t* raw = NULL; size_t raw_size = 0;
-  if (read_file(g_opt.input, &raw, &raw_size) != 0) { free(ctx); return 1; }
+  if (g_opt.in_fd >= 0) {
+    if (read_fd_all(g_opt.in_fd, &raw, &raw_size) != 0) { LOGE("read --in-fd %d failed", g_opt.in_fd); free(ctx); return 1; }
+  } else if (read_file(g_opt.input, &raw, &raw_size) != 0) { free(ctx); return 1; }
 
   session_t s;
   if (session_open(&s, ctx, NULL) != 0) { free(ctx); free(raw); session_free(&s); return 1; }
@@ -568,7 +750,9 @@ static int cmd_run(void) {
   printf("npu_us_avg %.1f\n", (double)sum / repeat);
   printf("npu_ms_avg %.3f\n", (double)sum / repeat / 1000.0);
 
-  if (dump_output(&s, g_opt.output, g_opt.out_fp32) != 0) {
+  int drc = (g_opt.out_fd >= 0) ? (dump_output_fd(&s, g_opt.out_fd, g_opt.out_fp32) == 0 ? 0 : -1)
+                                 : dump_output(&s, g_opt.output, g_opt.out_fp32);
+  if (drc != 0) {
     LOGE("failed to dump output");
     session_free(&s);
     return 1;
@@ -609,17 +793,137 @@ static int run_one(session_t* s, const char* in_path, const char* out_path, doub
   return 0;
 }
 
+/* ---- static-frame detector: mean |prev-next| over the 128x256x6 RGB pair ---- */
+static double flow_mad_of(const uint8_t* raw, size_t raw_size, size_t* pixels_out) {
+  size_t floats = raw_size / 4;
+  size_t pixels = floats / 6;
+  if (pixels > 128u * 256u) pixels = 128u * 256u;
+  const float* p = (const float*)raw;
+  double acc = 0.0;
+  for (size_t i = 0; i < pixels; i++) {
+    const float* q = p + i * 6;
+    acc += fabs((double)(q[0] - q[3])) + fabs((double)(q[1] - q[4])) + fabs((double)(q[2] - q[5]));
+  }
+  if (pixels_out) *pixels_out = pixels;
+  return pixels ? acc / (double)(pixels * 3u) : 0.0;
+}
+
+static size_t output_bytes(session_t* s, int as_fp32) {
+  Qnn_Tensor_t* t = &s->outputs[0];
+  Qnn_DataType_t dt = t->version == QNN_TENSOR_VERSION_1 ? t->v1.dataType : t->v2.dataType;
+  size_t n = tensor_elements(t);
+  if (dt == QNN_DATATYPE_FLOAT_32) return n * 4;
+  if (dt == QNN_DATATYPE_FLOAT_16) return as_fp32 ? n * 4 : n * 2;
+  return n;
+}
+
+static int write_zero_file(const char* path, size_t bytes) {
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) return -1;
+  static const float zeros[1024] = {0};
+  size_t left = bytes;
+  while (left > 0) {
+    size_t n = left > sizeof(zeros) ? sizeof(zeros) : left;
+    if (write_all(fd, zeros, n) != 0) { close(fd); return -1; }
+    left -= n;
+  }
+  close(fd);
+  return 0;
+}
+
+/* ---- thermal helper for the optional auto policy ---- */
+static int read_max_temp_mc(void) {
+  int best = -1;
+  for (int z = 0; z < 64; z++) {
+    char p[96];
+    snprintf(p, sizeof(p), "/sys/class/thermal/thermal_zone%d/temp", z);
+    FILE* f = fopen(p, "r");
+    if (!f) continue;
+    int v = -1;
+    if (fscanf(f, "%d", &v) == 1 && v > best) best = v;
+    fclose(f);
+  }
+  return best;
+}
+
 typedef struct {
+  session_t sr;
+  session_t fl;
   int sr_ok;
   int flow_ok;
   int sr_count;
   int flow_count;
+  int static_skips;
   double sr_ms;    /* last SR daemon-side time (graphExecute only) */
   double flow_ms;
   double sr_rtt_ms; /* last SR round trip incl. raw file IO */
   double flow_rtt_ms;
+  double threshold; /* MAD threshold, 0 = off */
   char flow_file[64];
 } daemon_stats_t;
+
+static void daemon_close_models(daemon_stats_t* st) {
+  if (st->flow_ok) session_free(&st->fl);
+  if (st->sr_ok) session_free(&st->sr);
+  memset(&st->fl, 0, sizeof(st->fl));
+  memset(&st->sr, 0, sizeof(st->sr));
+  st->flow_ok = 0;
+  st->sr_ok = 0;
+}
+
+static int daemon_open_models(daemon_stats_t* st, const char* sr_name) {
+  memset(&st->sr, 0, sizeof(st->sr));
+  memset(&st->fl, 0, sizeof(st->fl));
+  st->sr_ok = 0;
+  st->flow_ok = 0;
+  char* sr_path = path_join(g_opt.models_dir, sr_name);
+  if (session_open(&st->sr, sr_path, NULL) != 0) {
+    LOGE("daemon: SR model %s failed to load", sr_path);
+    free(sr_path);
+    return -1;
+  }
+  free(sr_path);
+  st->sr_ok = 1;
+  LOGI("daemon: SR graph %s loaded", st->sr.graph_name);
+
+  /* Flow model: follow the SR arch (v81 -> flow.bin, v79 -> flow_v79.bin).
+   * A missing/broken flow model must NOT block SR. */
+  snprintf(st->flow_file, sizeof(st->flow_file), "%s", strstr(sr_name, "v79") ? "flow_v79.bin" : "flow.bin");
+  char* fl_path = path_join(g_opt.models_dir, st->flow_file);
+  if (session_open(&st->fl, fl_path, NULL) == 0) {
+    st->flow_ok = 1;
+    LOGI("daemon: Flow graph %s loaded (%s)", st->fl.graph_name, st->flow_file);
+  } else {
+    LOGE("daemon: Flow model %s failed to load (SR still available)", fl_path);
+    memset(&st->fl, 0, sizeof(st->fl));
+  }
+  free(fl_path);
+  return 0;
+}
+
+/* tear down both sessions + HTP ext, apply new perf_profile, rebuild everything.
+ * Rolls back to the previous profile if anything fails. */
+static int daemon_switch_profile(daemon_stats_t* st, const char* newp, const char* sr_name) {
+  char old[32];
+  snprintf(old, sizeof(old), "%s", g_perf_profile);
+  if (strcmp(old, newp) == 0) return 0;
+  daemon_close_models(st);
+  ext_unload();
+  snprintf(g_perf_profile, sizeof(g_perf_profile), "%s", newp);
+  int ok = (ext_load() == 0) && (daemon_open_models(st, sr_name) == 0);
+  if (ok) {
+    st->sr_ms = st->flow_ms = st->sr_rtt_ms = st->flow_rtt_ms = 0.0;
+    LOGI("daemon: perf_profile switched %s -> %s", old, newp);
+    return 0;
+  }
+  LOGE("daemon: perf_profile switch to %s failed, rolling back to %s", newp, old);
+  daemon_close_models(st);
+  ext_unload();
+  snprintf(g_perf_profile, sizeof(g_perf_profile), "%s", old);
+  ext_load();
+  daemon_open_models(st, sr_name);
+  return -1;
+}
 
 static int cmd_start(const char* package) {
   mkdir(runtime_dir(), 0775);
@@ -686,46 +990,54 @@ static int cmd_start(const char* package) {
   }
   daemon_stats_t st;
   memset(&st, 0, sizeof(st));
+  st.threshold = g_static_threshold;
 
+  ext_load();  /* optional: ignore failure, deviceCreate(NULL) fallback */
   const char* sr_name = g_opt.model ? g_opt.model : "sr_x2.bin";
-  session_t sr;
-  char* sr_path = path_join(g_opt.models_dir, sr_name);
-  if (session_open(&sr, sr_path, NULL) != 0) {
-    LOGE("daemon: SR model %s failed to load", sr_path);
-    free(sr_path);
-    _exit(1);
-  }
-  free(sr_path);
-  st.sr_ok = 1;
-  LOGI("daemon: SR graph %s loaded", sr.graph_name);
-
-  /* Flow model: follow the SR arch (v81 -> flow.bin, v79 -> flow_v79.bin).
-   * A missing/broken flow model must NOT block SR. */
-  snprintf(st.flow_file, sizeof(st.flow_file), "%s",
-           strstr(sr_name, "v79") ? "flow_v79.bin" : "flow.bin");
-  session_t fl;
-  memset(&fl, 0, sizeof(fl));
-  char* fl_path = path_join(g_opt.models_dir, st.flow_file);
-  if (session_open(&fl, fl_path, NULL) == 0) {
-    st.flow_ok = 1;
-    LOGI("daemon: Flow graph %s loaded (%s)", fl.graph_name, st.flow_file);
-  } else {
-    LOGE("daemon: Flow model %s failed to load (SR still available)", fl_path);
-    memset(&fl, 0, sizeof(fl));
-  }
-  free(fl_path);
+  if (daemon_open_models(&st, sr_name) != 0) _exit(1);
 
   char ready = 'R';
   ssize_t wn = write(rp[1], &ready, 1);
   (void)wn;
   close(rp[1]);
 
+  /* ---- optional auto perf policy: idle -> low_power_saver, hot -> power_saver */
+  const char* base_prof = g_perf_profile;
+  char base_copy[32];
+  snprintf(base_copy, sizeof(base_copy), "%s", g_perf_profile);
+  int auto_mode = 0;      /* 0 = base, 1 = idle low_power_saver, 2 = hot power_saver */
+  int idle_windows = 0;
+  int idle_windows_max = 4;
+  int temp_extreme_mc = 80000;
+  {
+    const char* e = getenv("CFSS_IDLE_WINDOWS");
+    if (e && atoi(e) > 0) idle_windows_max = atoi(e);
+    e = getenv("CFSS_TEMP_EXTREME_MC");
+    if (e && atoi(e) > 0) temp_extreme_mc = atoi(e);
+  }
+  (void)base_prof;
+
   for (;;) {
+    struct pollfd pfd;
+    pfd.fd = srv; pfd.events = POLLIN; pfd.revents = 0;
+    int pr = poll(&pfd, 1, 250);
+    if (pr < 0) { if (errno == EINTR) continue; break; }
+    if (pr == 0) {
+      if (!g_perf_auto || !g_ext) continue;
+      int temp = read_max_temp_mc();
+      if (temp >= temp_extreme_mc && auto_mode != 2 && strcmp(g_perf_profile, "power_saver") != 0) {
+        if (daemon_switch_profile(&st, "power_saver", sr_name) == 0) auto_mode = 2;
+        idle_windows = 0;
+      } else if (auto_mode == 0 && ++idle_windows >= idle_windows_max) {
+        if (daemon_switch_profile(&st, "low_power_saver", sr_name) == 0) auto_mode = 1;
+      }
+      continue;
+    }
     int c = accept(srv, NULL, NULL);
     if (c < 0) { if (errno == EINTR) continue; break; }
     char line[1200] = {0};
     ssize_t r = recv(c, line, sizeof(line) - 1, 0);
-    char resp[256] = "err\n";
+    char resp[512] = "err\n";
     int quit = 0;
     if (r <= 0) {
       snprintf(resp, sizeof(resp), "err empty\n");
@@ -735,14 +1047,58 @@ static int cmd_start(const char* package) {
     } else if (strncmp(line, "stats", 5) == 0) {
       snprintf(resp, sizeof(resp),
                "ok sr_loaded=%d flow_loaded=%d sr_ms=%.3f flow_ms=%.3f sr_count=%d flow_count=%d "
-               "sr_rtt_ms=%.3f flow_rtt_ms=%.3f flow_model=%s\n",
+               "sr_rtt_ms=%.3f flow_rtt_ms=%.3f flow_model=%s perf_profile=%s static_threshold=%.6f "
+               "static_skips=%d ext=%d auto=%d\n",
                st.sr_ok, st.flow_ok, st.sr_ms, st.flow_ms, st.sr_count, st.flow_count,
-               st.sr_rtt_ms, st.flow_rtt_ms, st.flow_file);
+               st.sr_rtt_ms, st.flow_rtt_ms, st.flow_file, g_perf_profile, st.threshold,
+               st.static_skips, g_ext != NULL, g_perf_auto);
+    } else if (strncmp(line, "perf ", 5) == 0) {
+      char np[32] = {0};
+      if (sscanf(line + 5, "%31s", np) != 1) {
+        snprintf(resp, sizeof(resp), "err bad_args\n");
+      } else {
+        if (!strcmp(np, "default")) snprintf(np, sizeof(np), "high_performance");
+        if (!profile_valid(np)) {
+          snprintf(resp, sizeof(resp), "err bad_profile %s\n", np);
+        } else if (g_ext == NULL && ext_load() != 0) {
+          snprintf(resp, sizeof(resp), "err no_ext\n");
+        } else if (daemon_switch_profile(&st, np, sr_name) != 0) {
+          snprintf(resp, sizeof(resp), "err perf_failed (rolled back to %s)\n", g_perf_profile);
+        } else {
+          auto_mode = 0;
+          snprintf(base_copy, sizeof(base_copy), "%s", g_perf_profile);
+          snprintf(resp, sizeof(resp), "ok perf_profile=%s\n", g_perf_profile);
+        }
+      }
+    } else if (strncmp(line, "flowdiff ", 9) == 0) {
+      char in_path[512] = {0}, out_json[512] = {0};
+      if (sscanf(line + 9, "%511s %511s", in_path, out_json) == 2) {
+        uint8_t* raw = NULL; size_t rs = 0;
+        if (read_file(in_path, &raw, &rs) != 0) {
+          snprintf(resp, sizeof(resp), "err io\n");
+        } else {
+          size_t pix = 0;
+          double mad = flow_mad_of(raw, rs, &pix);
+          free(raw);
+          int is_static = (st.threshold > 0 && mad < st.threshold) ? 1 : 0;
+          char js[256];
+          int jl = snprintf(js, sizeof(js),
+                            "{\"mad\": %.6f, \"pixels\": %zu, \"threshold\": %.6f, \"static\": %s}\n",
+                            mad, pix, st.threshold, is_static ? "true" : "false");
+          if (write_file(out_json, js, (size_t)jl) != 0) {
+            snprintf(resp, sizeof(resp), "err io_json\n");
+          } else {
+            snprintf(resp, sizeof(resp), "ok mad %.6f static %d\n", mad, is_static);
+          }
+        }
+      } else {
+        snprintf(resp, sizeof(resp), "err bad_args\n");
+      }
     } else if (strncmp(line, "sr ", 3) == 0) {
       char in_path[512] = {0}, out_path[512] = {0};
       if (sscanf(line + 3, "%511s %511s", in_path, out_path) == 2) {
         double ms = 0.0;
-        int rc = run_one(&sr, in_path, out_path, &ms);
+        int rc = run_one(&st.sr, in_path, out_path, &ms);
         if (rc == 0) {
           st.sr_ms = ms; st.sr_count++;
           snprintf(resp, sizeof(resp), "ok %.3f\n", ms);
@@ -757,14 +1113,40 @@ static int cmd_start(const char* package) {
         snprintf(resp, sizeof(resp), "err no_flow_model\n");
       } else {
         char in_path[512] = {0}, out_path[512] = {0};
-        if (sscanf(line + 5, "%511s %511s", in_path, out_path) == 2) {
-          double ms = 0.0;
-          int rc = run_one(&fl, in_path, out_path, &ms);
-          if (rc == 0) {
-            st.flow_ms = ms; st.flow_count++;
-            snprintf(resp, sizeof(resp), "ok %.3f\n", ms);
+        double th = st.threshold;
+        int nf = sscanf(line + 5, "%511s %511s %lf", in_path, out_path, &th);
+        if (nf >= 2) {
+          int is_static = 0;
+          double mad = -1.0;
+          if (th > 0) {
+            uint8_t* raw = NULL; size_t rs = 0;
+            if (read_file(in_path, &raw, &rs) == 0) {
+              mad = flow_mad_of(raw, rs, NULL);
+              free(raw);
+              if (mad < th) is_static = 1;
+            }
+          }
+          if (is_static) {
+            uint64_t t0 = now_us();
+            int wrc = write_zero_file(out_path, output_bytes(&st.fl, 1));
+            double rtt = (double)(now_us() - t0) / 1000.0;
+            if (wrc == 0) {
+              st.static_skips++; st.flow_ms = 0.0; st.flow_rtt_ms = rtt;
+              snprintf(resp, sizeof(resp), "ok static %.6f\n", mad);
+            } else {
+              snprintf(resp, sizeof(resp), "err flow_failed code=4\n");
+            }
           } else {
-            snprintf(resp, sizeof(resp), "err flow_failed code=%d\n", rc);
+            double ms = 0.0;
+            uint64_t t0 = now_us();
+            int rc = run_one(&st.fl, in_path, out_path, &ms);
+            if (rc == 0) {
+              st.flow_ms = ms; st.flow_count++;
+              st.flow_rtt_ms = (double)(now_us() - t0) / 1000.0;
+              snprintf(resp, sizeof(resp), "ok %.3f\n", ms);
+            } else {
+              snprintf(resp, sizeof(resp), "err flow_failed code=%d\n", rc);
+            }
           }
         } else {
           snprintf(resp, sizeof(resp), "err bad_args\n");
@@ -777,14 +1159,21 @@ static int cmd_start(const char* package) {
     (void)sn;
     close(c);
     if (quit) break;
+    /* any served request wakes the auto policy back to the base profile */
+    if (g_perf_auto && auto_mode != 0) {
+      idle_windows = 0;
+      if (daemon_switch_profile(&st, base_copy, sr_name) == 0) auto_mode = 0;
+    } else if (g_perf_auto) {
+      idle_windows = 0;
+    }
   }
   close(srv);
   unlink(sock_path);
   char pf[512];
   pid_file_path(pf, sizeof(pf), package);
   unlink(pf);
-  if (st.flow_ok) session_free(&fl);
-  session_free(&sr);
+  ext_unload();
+  daemon_close_models(&st);
   _exit(0);
 }
 
@@ -831,25 +1220,135 @@ static int cmd_stop(const char* package) {
   return 0;
 }
 
+static int is_qnn_sock(const char* name) {
+  size_t n = strlen(name);
+  return strncmp(name, "qnn_runner_", 11) == 0 && n > 16 && !strcmp(name + n - 5, ".sock");
+}
+
+static int scan_sock_dir_ok(const char* path) { return path && path[0] && access(path, F_OK) == 0; }
+
+static int scan_sock_dir(const char* dir, char* out, size_t n) {
+  DIR* d = opendir(dir);
+  if (!d) return 0;
+  struct dirent* e;
+  int found = 0;
+  while ((e = readdir(d)) != NULL) {
+    if (!is_qnn_sock(e->d_name)) continue;
+    snprintf(out, n, "%s/%s", dir, e->d_name);
+    if (access(out, F_OK) != 0) continue;
+    found = 1;
+    break;
+  }
+  closedir(d);
+  return found;
+}
+
+/* locate the running daemon socket: --ipc, then CFSS_RUNTIME_DIR, then the
+ * state dirs that backend.sh uses on device */
+static int find_socket(char* out, size_t n) {
+  out[0] = 0;
+  if (g_opt.ipc) {
+    if (strlen(g_opt.ipc) < sizeof(((struct sockaddr_un*)0)->sun_path)) {
+      snprintf(out, n, "%s", g_opt.ipc);
+      return 0;
+    }
+    return -1;
+  }
+  if (!scan_sock_dir(runtime_dir(), out, n)) {
+    const char* roots[] = {"/data/local/tmp/cfss_qnn_state", NULL};
+    for (int i = 0; roots[i] && !scan_sock_dir(roots[i], out, n); i++) {}
+    if (out[0] == 0 || !scan_sock_dir_ok(out)) {
+      /* search one level below /data/local/tmp/cfss_qnn_state */
+      DIR* d = opendir("/data/local/tmp/cfss_qnn_state");
+      if (d) {
+        struct dirent* e;
+        while ((e = readdir(d)) != NULL) {
+          if (e->d_name[0] == '.') continue;
+          char sub[400];
+          snprintf(sub, sizeof(sub), "/data/local/tmp/cfss_qnn_state/%s", e->d_name);
+          if (scan_sock_dir(sub, out, n)) break;
+        }
+        closedir(d);
+      }
+    }
+    if (!scan_sock_dir_ok(out)) {
+      if (!scan_sock_dir("/data/local/tmp/cfss", out, n)) scan_sock_dir("/data/local/tmp", out, n);
+    }
+  }
+  return (out[0] && scan_sock_dir_ok(out)) ? 0 : -1;
+}
+
+static int ipc_request(const char* sock, const char* cmd, char* resp, size_t rn) {
+  int c = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (c < 0) return -1;
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  if (strlen(sock) >= sizeof(addr.sun_path)) { close(c); return -1; }
+  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock);
+  if (connect(c, (struct sockaddr*)&addr, sizeof(addr)) != 0) { close(c); return -1; }
+  send(c, cmd, strlen(cmd), 0);
+  ssize_t r = recv(c, resp, rn - 1, 0);
+  close(c);
+  if (r <= 0) return -1;
+  resp[r] = 0;
+  return 0;
+}
+
 static int cmd_status(void) {
-  const char* pkg = g_opt.model ? g_opt.model : "default";
-  (void)pkg;
   printf("runtime_dir: %s\n", runtime_dir());
   printf("lib_dir: %s\n", default_lib_dir());
   printf("models_dir: %s\n", g_opt.models_dir ? g_opt.models_dir : "(unset)");
-  /* probe pid files */
-  printf("probe: run `qnn_runner probe` for HTP reachability\n");
+  char sock[256] = {0}, resp[512] = {0};
+  if (find_socket(sock, sizeof(sock)) == 0 && ipc_request(sock, "stats", resp, sizeof(resp)) == 0) {
+    printf("socket: %s\n", sock);
+    printf("daemon: %s", resp);
+  } else {
+    printf("daemon: not running (no socket found)\n");
+  }
+  return 0;
+}
+
+static int cmd_perf_cli(const char* profile) {
+  if (!profile) { LOGE("perf needs a profile name"); return 2; }
+  char sock[256] = {0}, resp[512] = {0}, req[64];
+  if (find_socket(sock, sizeof(sock)) != 0) { LOGE("perf: no daemon socket found"); return 1; }
+  snprintf(req, sizeof(req), "perf %s", profile);
+  if (ipc_request(sock, req, resp, sizeof(resp)) != 0) { LOGE("perf: request failed (%s)", sock); return 1; }
+  printf("%s", resp);
+  return strncmp(resp, "ok", 2) == 0 ? 0 : 1;
+}
+
+static int cmd_flowdiff_cli(const char* in_path, const char* out_json) {
+  if (!in_path || !out_json) { LOGE("flowdiff needs <in.raw> <out.json>"); return 2; }
+  uint8_t* raw = NULL; size_t rs = 0;
+  if (read_file(in_path, &raw, &rs) != 0) { LOGE("flowdiff: cannot read %s", in_path); return 1; }
+  size_t pix = 0;
+  double mad = flow_mad_of(raw, rs, &pix);
+  free(raw);
+  int is_static = (g_static_threshold > 0 && mad < g_static_threshold) ? 1 : 0;
+  char js[256];
+  int jl = snprintf(js, sizeof(js),
+                    "{\"mad\": %.6f, \"pixels\": %zu, \"threshold\": %.6f, \"static\": %s}\n",
+                    mad, pix, g_static_threshold, is_static ? "true" : "false");
+  if (write_file(out_json, js, (size_t)jl) != 0) { LOGE("flowdiff: cannot write %s", out_json); return 1; }
+  printf("mad=%.6f pixels=%zu threshold=%.6f static=%d\n", mad, pix, g_static_threshold, is_static);
   return 0;
 }
 
 static void usage(void) {
   printf(
       "qnn_runner <command> [options]\n"
-      "  probe [package]      check QNN libs + HTP + model availability\n"
+      "  probe [package]      check QNN libs + HTP + ext + model availability\n"
       "  start <package>      daemonize, load SR+Flow in the child, serve IPC on the socket\n"
-      "                       commands: sr <in.raw> <out.raw> | flow <in.raw> <out.raw> | stats | stop\n"
+      "                       commands: sr <in.raw> <out.raw> | flow <in.raw> <out.raw> [threshold]\n"
+      "                                 flowdiff <in.raw> <out.json> | perf <profile> | stats | stop\n"
       "  stop  <package>      idempotent stop, frees QNN context\n"
-      "  status               print paths/state\n"
+      "  status               print paths/state + daemon stats (auto-discovers socket)\n"
+      "  perf <profile>       hot-switch perf_profile of the running daemon\n"
+      "                       (burst|balanced|sustained_high_performance|high_performance|\n"
+      "                        power_saver|low_power_saver|high_power_saver|extreme_power_saver)\n"
+      "  flowdiff <in> <json> compute prev/next MAD locally, write json, print mad/static\n"
       "  run                  offline single-frame inference\n"
       "options:\n"
       "  --qnn-lib-dir <dir>  dir containing libQnnHtp.so / libQnnSystem.so\n"
@@ -857,6 +1356,12 @@ static void usage(void) {
       "  --model <file>       context binary name or absolute path\n"
       "  --input <raw>        float32 raw input (NHWC by default)\n"
       "  --output <raw>       output raw path (float32 unless --out-fp16)\n"
+      "  --in-fd <n>          read input from an already-open fd (e.g. memfd), takes precedence over --input\n"
+      "  --out-fd <n>         write output to an already-open fd, takes precedence over --output\n"
+      "  --perf-profile <p>   HTP perf_profile (default env CFSS_HTP_PERF_PROFILE or balanced)\n"
+      "  --perf-auto          enable idle->low_power_saver / thermal->power_saver policy (env CFSS_HTP_PERF_AUTO=1)\n"
+      "  --static-threshold <v>  MAD threshold for static-frame skip (default env CFSS_STATIC_THRESHOLD or 0=off)\n"
+      "  --soc-model <id>     HTP soc model for ext device config (default 87 = SM8850 / v81)\n"
       "  --repeat N           repeat inference N times\n"
       "  --mode sr|flow       informational\n"
       "  --scale 1.5|2        informational for sr\n"
@@ -868,11 +1373,12 @@ static void usage(void) {
 int main(int argc, char** argv) {
   if (argc < 2) { usage(); return 2; }
   const char* cmd = argv[1];
-  const char* package = NULL;
+  const char* pos[4] = {0};
+  int npos = 0;
 
   for (int i = 2; i < argc; i++) {
     const char* a = argv[i];
-    if (a[0] != '-' && !package) { package = a; continue; }
+    if (a[0] != '-') { if (npos < 4) pos[npos++] = a; continue; }
     if (!strcmp(a, "--qnn-lib-dir") && i + 1 < argc) g_opt.qnn_lib_dir = argv[++i];
     else if (!strcmp(a, "--models-dir") && i + 1 < argc) g_opt.models_dir = argv[++i];
     else if (!strcmp(a, "--model") && i + 1 < argc) g_opt.model = argv[++i];
@@ -885,15 +1391,39 @@ int main(int argc, char** argv) {
     else if (!strcmp(a, "--repeat") && i + 1 < argc) g_opt.repeat = atoi(argv[++i]);
     else if (!strcmp(a, "--out-fp16")) g_opt.out_fp32 = 0;
     else if (!strcmp(a, "--in-nchw")) g_opt.in_nchw = 1;
+    else if (!strcmp(a, "--in-fd") && i + 1 < argc) g_opt.in_fd = atoi(argv[++i]);
+    else if (!strcmp(a, "--out-fd") && i + 1 < argc) g_opt.out_fd = atoi(argv[++i]);
+    else if (!strcmp(a, "--perf-profile") && i + 1 < argc) g_opt.perf_profile = argv[++i];
+    else if (!strcmp(a, "--perf-auto")) g_opt.perf_auto = 1;
+    else if (!strcmp(a, "--static-threshold") && i + 1 < argc) g_opt.static_threshold = argv[++i];
+    else if (!strcmp(a, "--soc-model") && i + 1 < argc) g_opt.soc_model = argv[++i];
     else if (!strcmp(a, "--log") && i + 1 < argc) g_opt.log_level = strcmp(argv[++i], "info") == 0 ? 2 : 1;
     else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(); return 0; }
   }
+
+  const char* package = npos > 0 ? pos[0] : NULL;
+
+  /* resolve perf_profile / static threshold / soc model / auto from args + env */
+  const char* pp = g_opt.perf_profile;
+  if (!pp || !*pp) pp = getenv("CFSS_HTP_PERF_PROFILE");
+  if (!pp || !*pp) pp = "balanced";
+  if (!strcmp(pp, "default")) pp = "high_performance";
+  if (!profile_valid(pp)) { LOGE("invalid perf profile '%s'", pp); return 2; }
+  snprintf(g_perf_profile, sizeof(g_perf_profile), "%s", pp);
+  const char* sm = g_opt.soc_model ? g_opt.soc_model : getenv("CFSS_HTP_SOC_MODEL");
+  if (sm && atoi(sm) > 0) g_soc_model = atoi(sm);
+  const char* th = g_opt.static_threshold ? g_opt.static_threshold : getenv("CFSS_STATIC_THRESHOLD");
+  if (th && atof(th) > 0) g_static_threshold = atof(th);
+  const char* pa = getenv("CFSS_HTP_PERF_AUTO");
+  if (g_opt.perf_auto || (pa && (!strcmp(pa, "1") || !strcasecmp(pa, "true")))) g_perf_auto = 1;
 
   if (!strcmp(cmd, "probe")) return cmd_probe(package);
   if (!strcmp(cmd, "run")) return cmd_run();
   if (!strcmp(cmd, "start")) return cmd_start(package ? package : "default");
   if (!strcmp(cmd, "stop")) return cmd_stop(package ? package : "default");
-  if (!strcmp(cmd, "status")) return cmd_status();
+  if (!strcmp(cmd, "status") || !strcmp(cmd, "stats")) return cmd_status();
+  if (!strcmp(cmd, "perf")) return cmd_perf_cli(package);
+  if (!strcmp(cmd, "flowdiff")) return cmd_flowdiff_cli(pos[0], pos[1]);
   usage();
   return 2;
 }

@@ -7,8 +7,11 @@
 
 ```
 backends/qcom_npu/
-├── qnn_runner              # arm64-v8a 可执行（NDK r27b，API 30+，动态加载 QNN；含常驻 IPC）
-├── cfss_offline            # arm64-v8a 离线帧管线验证工具（Flow → CPU warp/blend → SR 2×）
+├── qnn_runner              # arm64-v8a 可执行（NDK r27b，API 30+；常驻 IPC + perf_profile + 静止跳过 + fd I/O）
+├── libhtpextshim.so        # HTP extensions C++ 包装（perf_profile 用，qnn_runner 运行时 dlopen；runtime/ 下也有一份）
+├── cfss_offline            # arm64-v8a 离线帧管线验证工具（两帧插帧 + 多帧时域超分 CFTSR-lite）
+├── cfss_capture.jar        # app_process 系统层镜像采集探针（classes.dex）
+├── cfss_gpu                # EGL pbuffer + GLES3 合成骨架（warp_blend / hud_mask / sr_lite）
 ├── backend.sh              # CFSS 后端契约：probe / start / stop / status
 ├── pipeline/               # cfss_offline.c + build_offline.sh
 ├── models/
@@ -31,7 +34,9 @@ backends/qcom_npu/
 │   └── verify_onnx.py      # onnxruntime CPU 形状/通道校验
 └── build/
     ├── onnx/               # gen_models.py（读 weights/*.npz）+ sr_x2.onnx + flow.onnx
-    ├── runner/             # qnn_runner.c + build.sh
+    ├── runner/             # qnn_runner.c + build.sh + ext/htp_ext_shim.cpp
+    ├── capture/            # CfssCapture.java + build_capture.sh
+    ├── gpu/                # cfss_gpu.c + build_gpu.sh + shaders/{warp_blend,hud_mask,sr_lite}.frag
     └── scripts/            # htp_v81.json / htp_v79.json / backend_ext_v81.json / convert_all.sh
 ```
 
@@ -140,3 +145,125 @@ sh build/runner/build.sh build-arm64
 
 `convert_all.sh` 里 `backend_ext_v81.json` 的 `config_file_path` 必须指向 **绝对路径**的 `htp_v81.json`，写错就会报 `Unable to initialize backend extensions`。
 生成后可用 `qnn-context-binary-utility --context_binary models/sr_x2.bin --json_file /tmp/i.json` 校验：`socModel 87` = SM8850，`socModel 69` = SM8750。
+
+---
+
+## 第三轮新增（v0.0.5）：功耗档 + 静止跳过 + 多帧时域超分 + 采集探针 + GPU 骨架
+
+### 0. 本轮改动文件
+
+| 文件 | 说明 |
+|---|---|
+| `qnn_runner` | 覆盖：perf_profile、静止跳过、flowdiff、`--in-fd/--out-fd`、`stats` 扩展、CLI `stats/perf` 自动找 socket |
+| `libhtpextshim.so` | 新增（顶层 + `runtime/` 各一份）：HTP extensions 的 C++ 包装（NDK clang++ / libc++），qnn_runner 运行时 dlopen |
+| `cfss_offline` | 覆盖：多帧时域超分 CFTSR-lite（原 `--synth` / `--prev/--next` 两帧模式保持不变） |
+| `cfss_capture.jar` | 新增：`app_process` 系统层镜像采集探针（classes.dex 6920 B） |
+| `cfss_gpu` | 新增：EGL pbuffer + GLES3 合成骨架（warp_blend / hud_mask / sr_lite） |
+| `build/capture/` | `CfssCapture.java`（删掉 2 个 hidden API 的编译期 import，运行时仍全反射）+ `build_capture.sh` |
+| `build/gpu/` | `cfss_gpu.c` + `build_gpu.sh` + `shaders/*.frag` + 生成的 `shader_src.h` |
+| `build/runner/ext/` | `htp_ext_shim.cpp`（extern "C" 4 个入口） |
+
+### 1. qnn_runner：perf_profile / 静止跳过 / fd 路径
+
+**perf_profile 是怎么生效的**：`perf_profile` 不是 `QnnHtpPerfInfrastructure` 的 power mode，而是 `libQnnHtpNetRunExtensions.so`
+的 JSON schema 定义的（`{"devices":[{"cores":[{"perf_profile":"<name>"}]}]}`），由该库导出的 C++（libc++ ABI）`IBackend` 接口实现：
+`create → setupLogging → initialize(libQnnHtp.so 的 handle) → loadConfig(json) → beforeCreateDevice(socModel, &configs) → afterCreateDevice`。
+`libhtpextshim.so` 把它包成 `htp_ext_open / htp_ext_device_configs / htp_ext_after_device / htp_ext_close`；
+`session_open()` 里把 `beforeCreateDevice(socModel)` 拿到的 `QnnDevice_Config_t*[]` 传给 `api.deviceCreate(log, cfgs, &device)`。
+- 必须用 **NDK clang++（libc++）** 编 shim：用 libstdc++ 编出来调 `loadConfig` 会报 `Cannot open file <乱码>`（std::string ABI 不匹配）。
+- `socModel` 必须给 **87**（SM8850）：给 0 时 `beforeCreateDevice` 返回 0 个 config（x86 上用同一份库验证：87 → 2 个 config；非法档名被库改成 HIGH_PERFORMANCE）。
+- shim 缺失 / `libQnnHtpNetRunExtensions.so` 不在 `--qnn-lib-dir` 时自动退回 `deviceCreate(log, NULL, &device)`，推理不受影响。
+
+参数与命令：
+
+- `--perf-profile <name>` / `CFSS_HTP_PERF_PROFILE`（默认 `balanced`）；可用：`burst / balanced / sustained_high_performance / high_performance / power_saver / low_power_saver / high_power_saver / extreme_power_saver`（`default` → high_performance）
+- `--soc-model <id>` / `CFSS_HTP_SOC_MODEL`（默认 87）
+- `--perf-auto` / `CFSS_HTP_PERF_AUTO=1`（默认关）：daemon 250 ms poll 一次；连续 `CFSS_IDLE_WINDOWS`（默认 4，≈1 s）无请求 → `low_power_saver`；热区温度 ≥ `CFSS_TEMP_EXTREME_MC`（默认 80000 = 80 ℃）→ `power_saver`；下一个请求到来后切回基础档（启动档或 `perf` 指定的档）
+- socket `perf <profile>`：释放 SR/Flow 两个 session + ext → 按新档重写 `<runtime_dir>/htp_ext_<profile>.json` → ext_load → 重开两个 session（不退出进程，socket 保持监听）；失败自动回滚旧档并回复 `err perf_failed (rolled back to ...)`
+- socket `stats`：在原有字段后追加 `perf_profile=.. static_threshold=.. static_skips=.. ext=0|1 auto=0|1`
+- CLI `qnn_runner stats`（= `status`，并打印 daemon 的 stats）与 `qnn_runner perf <profile>`：自动找 socket（`--ipc` → `$CFSS_RUNTIME_DIR/qnn_runner_*.sock` → `/data/local/tmp/cfss_qnn_state/*/qnn_runner_*.sock` → `/data/local/tmp/cfss` → `/data/local/tmp`），不需要知道 pkg
+- 静止跳过：`--static-threshold <v>` / `CFSS_STATIC_THRESHOLD`（默认 0=关）；socket `flow <in> <out> [threshold]` 第三参数可临时覆盖；`mad = mean|prevRGB − nextRGB|`（128×256×6 输入）；`mad < threshold` 时不调 `graphExecute`，写出**全零** flow 输出文件（保证下游仍可读），回复 `ok static <mad>`；正常仍回复 `ok <ms>`
+- socket `flowdiff <in.raw> <out.json>`：只算 MAD，写 `{"mad":..,"pixels":32768,"threshold":..,"static":true|false}`，回复 `ok mad <mad> static 0|1`；本地版 `qnn_runner flowdiff <in.raw> <out.json> [--static-threshold v]`（不依赖 daemon）
+- 零拷贝路径：`run --in-fd <n> --out-fd <n>` 直接读写已打开的 fd（memfd 等，优先于 `--input/--output`）
+
+设备侧验收（推回后）：
+
+```sh
+B=/data/adb/modules/cfss_universal/backends/qcom_npu
+sh $B/backend.sh status
+sh $B/backend.sh probe com.miHoYo.Yuanshen        # probe: htp ext OK perf_profile=balanced soc_model=87
+sh $B/backend.sh start com.miHoYo.Yuanshen
+$B/qnn_runner stats                                # 含 perf_profile=balanced ext=1
+$B/qnn_runner perf power_saver                     # ok perf_profile=power_saver
+$B/qnn_runner stats                                # perf_profile=power_saver（SR/Flow 已重建）
+# 热切后再跑 SR/Flow 验证仍可执行（cfss_offline --synth 或 qnn_runner run ...）
+$B/qnn_runner perf balanced
+# 静止跳过（同一个文件当 prev/next → mad=0）
+$B/qnn_runner flowdiff /data/local/tmp/frames_static.raw /data/local/tmp/flow_stat.json --static-threshold 0.002
+# → mad=0.000000 ... static=1；JSON 写到 flow_stat.json
+$B/qnn_runner run --repeat 50 --model sr_x2.bin --input tile.raw --output out.raw
+sh $B/backend.sh stop com.miHoYo.Yuanshen
+```
+
+> 如果 `probe` 显示 `htp ext NOT-APPLIED`：确认 `libhtpextshim.so` 在 `$B/` 或 `$B/runtime/`（runtime 目录会被模块镜像到 `/data/local/tmp/cfss_universal_qnn_runtime/`，记得删掉该目录里的旧 `qnn_runner`/`runtime` 镜像让它重同步），且 `--qnn-lib-dir` 下有 `libQnnHtpNetRunExtensions.so`。
+
+### 2. cfss_offline：多帧时域超分（CFTSR-lite）
+
+```sh
+# 5 帧序列（256×256×3 float32 raw）
+./cfss_offline --ipc <$CFSS_RUNTIME_DIR>/qnn_runner_<pkg>.sock \
+    --frames a.raw,b.raw,c.raw,d.raw,e.raw --out /data/local/tmp/tsr/t
+# 或者目录模式（按文件名排序，只收 256×256×3 的 *.raw，自动跳过 *.flow_* / *.sr_* / *.mid*）
+./cfss_offline --ipc <sock> --dir /data/local/tmp/frames --out /data/local/tmp/tsr/t
+# 可选：高清参考（512×512×3）→ 打印 PSNR；单个 ref 只对最后一帧
+./cfss_offline --ipc <sock> --dir ... --out ... --ref ref0.raw,ref1.raw,...
+# 可选：把静止阈值透传给 flow 命令（daemon 侧 --static-threshold 为 0 时用）
+... --skip-static 0.002
+```
+
+算法（第 N 帧，N≥1）：Flow(N-1→N) on HTP（128×256，mid-res 像素）→ 用双线性上采样的流场把上一帧的 **TSR**（512×512）和它的方差图一起 warp 到当前时刻 → 与当前帧 SR 按可信度融合：
+`d = 5×5 局部的 mean|SR_N − warped_TSR|`，`w = αmax · 1/(1+(d/τ)²) · 1/(1+0.5·var/τ²)`，`TSR_N = w·warped + (1−w)·SR_N`；越界像素 w=0；方差图按 `0.85·warped_var + 0.15·|SR_N − TSR_N|²` 更新。
+默认 `τ=0.06`（`--tau`）、`αmax=0.75`（`--alpha-max`）。
+
+输出：`<out>_sr_frameN.ppm`、`<out>_tsr_frameN.ppm`（N=0..K-1，512×512）；每帧一行
+`frame N: flow_ms=.. warp_ms=.. sr_ms=.. fuse_ms=.. sr_rtt_ms=.. psnr_sr=.. psnr_tsr=.. (ref|bilinear)`，最后一行 `summary: ...`。
+`--ref` 缺省时 PSNR 相对「当前帧 256×256 双线性 2×」计算（此时 `psnr_sr=99` 说明 SR 就是双线性基线，属正常）。
+原 `--synth` 两帧模式输出不变（`o_prev.ppm / o_mid.ppm / o_sr.ppm`），并顺手修了 `flow_rtt_ms` 那行打印成 SR 回复的问题。
+
+### 3. cfss_capture.jar
+
+`build_capture.sh` 用 JDK 17 + build-tools 35.0.0 的 d8 + `platforms/android-35/android.jar` 编译；原 `CfssCapture.java` 因 `import android.hardware.display.DisplayManagerGlobal;` 与 `import android.view.DisplayInfo;` 两个 hidden API 编译失败，已删掉这两行 import（代码里本来就是 `Class.forName` / 反射访问字段，功能不变）。
+
+```sh
+CLASSPATH=/data/adb/modules/cfss_universal/backends/qcom_npu/cfss_capture.jar \
+  app_process /system/bin CfssCapture --out /data/local/tmp/cfss_cap --frames 2 --wait-ms 2000
+ls -l /data/local/tmp/cfss_cap*.ppm
+```
+
+### 4. cfss_gpu：EGL pbuffer + GLES3 合成骨架
+
+`build/gpu/shaders/`：`warp_blend.frag`（prev/next RGB16F + RG16F flow → `0.5·prev(x+0.5d)+0.5·next(x−0.5d)`，`|d|` 钳到 `--max-flow`，与 CPU 参考同一坐标约定，已用 NDK `glslc` 校验通过）、`hud_mask.frag`（16 个归一化矩形 uniform，掩码内输出 `uBase` 原像素）、`sr_lite.frag`（Catmull-Rom 4×4 + 方向性斜坡锐化 `uSharp` + 双带限幅 `uRingLo=1.35 / uRingHi=2.35`）。shader 编译时嵌入 `shader_src.h`，运行时可用 `--shaders <dir>` 覆盖。
+
+```sh
+# 用 cfss_offline 产出的 prev/mid/flow_out 做对比（cfss_offline --synth --out /data/local/tmp/o 会写出 o.flow_out.raw / o.mid.raw）
+B=/data/adb/modules/cfss_universal/backends/qcom_npu
+$B/cfss_gpu --prev prev.raw --next next.raw --flow flow.raw --out /data/local/tmp/gpu_mid.ppm \
+            --raw-out /data/local/tmp/gpu_mid.raw --compare /data/local/tmp/o.mid.raw
+# 可选：HUD 掩码 + sr_lite
+$B/cfss_gpu ... --hud "0,0,0.25,0.25;0.75,0,1,1" --sr-out /data/local/tmp/gpu_sr.ppm
+# 或 --hud-masks hud_masks.json（{"masks":[[x0,y0,x1,y1],...]} 归一化坐标；>1.5 的值按像素处理）
+```
+
+`--compare` 打印 `psnr / max_abs_diff / mean_abs_diff`（输入/输出走 16F 纹理，理论误差在 1e-3 量级，PSNR 约 60–70 dB）。
+注意：`cfss_gpu` 是 EGL pbuffer 离线渲染，设备上若报 `eglGetDisplay/eglChooseConfig` 失败（某些 ROM 不给非特权进程 GPU 上下文），属预期限制，可后续换 Vulkan compute 或走 SurfaceTexture 路径。
+
+### 5. 重新编译
+
+```sh
+sh build/runner/build.sh build-arm64          # qnn_runner + libhtpextshim.so
+sh pipeline/build_offline.sh build-arm64      # cfss_offline
+sh build/gpu/build_gpu.sh build-arm64         # cfss_gpu（先生成 shader_src.h）
+ANDROID_SDK_ROOT=/path/android-sdk BUILD_TOOLS=$ANDROID_SDK_ROOT/build-tools/35.0.0 \
+  ANDROID_JAR=$ANDROID_SDK_ROOT/platforms/android-35/android.jar \
+  sh build/capture/build_capture.sh build-arm64   # cfss_capture.jar
+```

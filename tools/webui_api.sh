@@ -101,6 +101,10 @@ emit_backends() {
         _inj=$(cfss_backend_cap "$_bd" ANTICHEAT_INJECTION)
         _avail=0
         sh "$_be" probe >/dev/null 2>&1 && _avail=1
+        _perf=""
+        if [ "$_avail" = "1" ] && [ "$_id" = "qcom_npu" ]; then
+            _perf=$(sh "$_be" status 2>/dev/null | sed -n 's/.*perf_profile=\([a-z_]*\).*/\1/p' | head -1)
+        fi
         echo "BACKEND_BEGIN"
         echo "ID=$_id"
         echo "NAME=$_name"
@@ -108,6 +112,7 @@ emit_backends() {
         echo "REQUIRES_GAME_HOOK=$_hook"
         echo "ANTICHEAT_INJECTION=$_inj"
         echo "AVAILABLE=$_avail"
+        echo "PERF_PROFILE=$_perf"
         echo "BACKEND_END"
     done
 }

@@ -593,6 +593,7 @@
         var hookFlag = b.REQUIRES_GAME_HOOK === '1' || b.ANTICHEAT_INJECTION === '1';
         var sub = (b.NAME || '') + ' · ' + (b.CAPS || '无能力声明');
         if (hookFlag) sub += ' · 需注入游戏';
+        if (b.PERF_PROFILE) sub += ' · HTP 档 ' + b.PERF_PROFILE;
         html += '<div class="row"><div class="row-main"><div class="row-title">' + esc(b.ID) + '</div><div class="row-sub">' + esc(sub) + '</div></div>' +
           '<span class="badge ' + (avail ? 'ok' : '') + '">' + (avail ? '可用' : '不可用') + '</span></div>';
       });

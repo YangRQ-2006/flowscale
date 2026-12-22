@@ -7,7 +7,7 @@ English | [简体中文](README.md)
 FlowScale is a multi-OS, plugin-driven graphics enhancement module for rooted Android devices. It is designed around a simple idea: use the phone's **Hexagon NPU** for optical flow and lightweight neural super resolution, while keeping system integration safe, reversible, and extensible through per-app plugins and replaceable backends.
 
 <p>
-  <img alt="Version" src="https://img.shields.io/badge/version-0.0.5-blue.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.0.6-blue.svg">
   <img alt="Platform" src="https://img.shields.io/badge/Android-10%2B-3DDC84.svg?logo=android&logoColor=white">
   <img alt="Root" src="https://img.shields.io/badge/root-KernelSU%20%7C%20Magisk-orange.svg">
   <img alt="NPU" src="https://img.shields.io/badge/NPU-Snapdragon%20HTP%20v81-8957e5.svg">
@@ -15,7 +15,7 @@ FlowScale is a multi-OS, plugin-driven graphics enhancement module for rooted An
 </p>
 
 > [!IMPORTANT]
-> **Project status: early development (v0.0.5).**
+> **Project status: early development (v0.0.6).**
 > The QNN/HTP inference backend and the offline `Flow -> warp/blend -> SR` pipeline are verified on a Snapdragon 8 Elite Gen 5 device. The system-level frame capture / overlay presentation pipeline is **not wired yet**, so FlowScale does not change on-screen video or game rendering at this moment. The built-in GameManager downscale baseline is functional today. See [Roadmap](#roadmap).
 
 ---
@@ -123,7 +123,7 @@ Design notes: [`docs/P2_CAPTURE_OVERLAY_DESIGN.md`](docs/P2_CAPTURE_OVERLAY_DESI
 - Temporary KernelSU root, bootloader locked
 - HTP v81 runtime with v79 fallback models
 
-### Measured performance (v0.0.5)
+### Measured performance (v0.0.6)
 
 | Stage | Result | Notes |
 |---|---:|---|
@@ -440,9 +440,21 @@ See [`docs/DLSS_ROADMAP.md`](docs/DLSS_ROADMAP.md) for the full DLSS-on-mobile c
 
 ---
 
-## v0.0.5: thermal trend, one-tap low power, mode presets
+## v0.0.6: thermal trend, one-tap low power, mode presets
 
 - **Thermal history**: each poll appends `timestamp skin cpu gpu npu batt thermal_status` to `data/thermal_history.log` (kept to ~120–200 lines); the Status tab renders a sparkline of the last 10 skin temperatures.
 - **One-tap low power**: the Settings tab switches non-default game plugins to the performance preset (0.70×/45, TARGET_MODE=performance) and backs up the previous configs; "Restore" brings them back.
 - **Mode preset sync**: switching a game plugin's target mode also writes the matching downscale/FPS (performance 0.70×/45, balanced 0.80×/60, quality 0.90×/60).
 - **CLI**: `webui_api.sh history`, `history-clear`, `low-power on|off`.
+
+---
+
+## Cloud round 3 assets (v0.0.6)
+
+- **`qnn_runner`**: `perf_profile` (HTP power profile), static-frame skip (`flowdiff`, `flow ... <threshold>`), `--in-fd/--out-fd`, socket `perf <profile>`, extended `stats`; device probe reports `htp ext OK perf_profile=balanced soc_model=87`.
+- **NPU profile mapping**: `backend.sh` picks the HTP profile from plugin `TARGET_MODE` / thermal level: `performance`→`balanced`, `quality`→`sustained_high_performance`, thermal L1→`balanced`, thermal L2→`power_saver`; override with `CFSS_HTP_PERF_PROFILE`.
+- **`cfss_gpu`**: EGL pbuffer + GLES3 `warp_blend` / `hud_mask` / `sr_lite` runs (~1.8–2.0 ms mid, 3.7 ms sr_lite/512×512).
+- **`cfss_capture.jar`**: compiled, but `DisplayManagerGlobal.getDisplay [int]` changed on Android 17 `app_process` (`NoSuchMethodException`); tracked in `for_cloud/README_第三轮产物修复说明.md`.
+- **`cfss_offline` multi-frame CFTSR-lite**: `ch==1` path called the 3-channel `sample_bilinear()` and over-read `var_prev` (SIGSEGV); fixed with `sample_bilinear1()`, source in `pipeline/cfss_offline.c` and `for_cloud/cfss_offline_fixed.c`; rebuild pending on cloud.
+- Backend hot-swap fix: re-applying config stops old `qnn_runner` before starting a new one.
+- WebUI Status tab shows the current backend HTP profile.

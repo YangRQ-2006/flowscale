@@ -15,13 +15,11 @@
  *       --out /data/local/tmp/cfss_cap --frames 2 --wait-ms 2000
  */
 import android.graphics.PixelFormat;
-import android.hardware.display.DisplayManagerGlobal;
 import android.media.Image;
 import android.media.ImageReader;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
-import android.view.DisplayInfo;
 import android.view.Surface;
 import android.view.SurfaceControl;
 import java.io.FileOutputStream;

@@ -8,10 +8,24 @@ set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 PKG=${2:-com.miHoYo.Yuanshen}
-RT=${CFSS_RUNTIME_DIR:-/data/adb/modules/cfss_universal/data/runtime/$PKG/qcom_npu}
+DATA_ROOT="${CFSS_DATA:-/data/adb/modules/cfss_universal/data}"
+CFSS_STATE_DIR="$DATA_ROOT/state"
+RT=${CFSS_RUNTIME_DIR:-$DATA_ROOT/runtime/$PKG/qcom_npu}
 CACHE="/data/local/tmp/cfss_universal_qnn_runtime"
 MODELS_DIR="$HERE/models"
 BIN="$HERE/qnn_runner"
+
+cfss_find_plugin_dir() {
+    _pdc="$1"
+    for _d in "$DATA_ROOT/plugins/$_pdc" "$DATA_ROOT/../plugins/$_pdc"; do
+        [ -f "$_d/plugin.conf" ] && { echo "$_d"; return 0; }
+    done
+    for _d in "$DATA_ROOT/plugins"/*; do
+        [ -f "$_d/plugin.conf" ] || continue
+        grep -q "^PACKAGE=$_pdc\$" "$_d/plugin.conf" 2>/dev/null && { echo "$_d"; return 0; }
+    done
+    return 1
+}
 
 ARCH="${CFSS_HTP_ARCH:-v81}"
 MODEL_SR="sr_x2.bin"
@@ -41,20 +55,23 @@ stage_runtime() {
     [ -f "$CACHE/libQnnHtp.so" ] || _need=1
     [ -f "$CACHE/libQnnSystem.so" ] || _need=1
     [ -f "$CACHE/qnn_runner" ] || _need=1
+    [ -f "$CACHE/libhtpextshim.so" ] || _need=1
     [ -f "$CACHE/$SKEL_REL/libQnnHtp${ARCH#v}Skel.so" ] || _need=1
     # 二进制更新后自动重新镜像（比较文件大小）
     if [ "$_need" = "0" ]; then
-        _a=$(wc -c < "$BIN" 2>/dev/null)
-        _b=$(wc -c < "$CACHE/qnn_runner" 2>/dev/null)
-        [ "$_a" = "$_b" ] || _need=1
-        _a=$(wc -c < "$HERE/runtime/libQnnHtp.so" 2>/dev/null)
-        _b=$(wc -c < "$CACHE/libQnnHtp.so" 2>/dev/null)
-        [ "$_a" = "$_b" ] || _need=1
+        for _pair in "$BIN:$CACHE/qnn_runner" "$HERE/runtime/libQnnHtp.so:$CACHE/libQnnHtp.so" "$HERE/libhtpextshim.so:$CACHE/libhtpextshim.so" "$HERE/runtime/libhtpextshim.so:$CACHE/libhtpextshim.so"; do
+            _src=${_pair%%:*}; _dst=${_pair##*:}
+            if [ -f "$_src" ]; then
+                _a=$(wc -c < "$_src" 2>/dev/null); _b=$(wc -c < "$_dst" 2>/dev/null)
+                [ "$_a" = "$_b" ] || _need=1
+            fi
+        done
     fi
     if [ "$_need" = "1" ]; then
         rm -rf "$CACHE"/* 2>/dev/null
         cp -a "$HERE/runtime/." "$CACHE/" 2>/dev/null || return 1
         cp -a "$BIN" "$CACHE/qnn_runner" 2>/dev/null || return 1
+        [ -f "$HERE/libhtpextshim.so" ] && cp -a "$HERE/libhtpextshim.so" "$CACHE/libhtpextshim.so" 2>/dev/null
         chown -R 0:0 "$CACHE" 2>/dev/null
         chmod 755 "$CACHE" 2>/dev/null
     fi
@@ -74,6 +91,31 @@ export DSP_LIBRARY_PATH="$CACHE/$SKEL_REL"
 export CFSS_RUNTIME_DIR="$QRT"
 
 COMMON="--qnn-lib-dir $CACHE --models-dir $MODELS_DIR --log warn"
+
+# NPU 功耗档：根据插件 TARGET_MODE / 温控档选择默认 profile（可用 CFSS_HTP_PERF_PROFILE 覆盖）
+cfss_perf_profile_for_pkg() {
+    _pkg="$1"
+    if [ -n "${CFSS_HTP_PERF_PROFILE:-}" ]; then
+        echo "$CFSS_HTP_PERF_PROFILE"; return 0
+    fi
+    _pdir=$(cfss_find_plugin_dir "$_pkg" 2>/dev/null)
+    _tm=balanced
+    if [ -n "$_pdir" ] && [ -f "$_pdir/plugin.conf" ]; then
+        _tm=$(sed -n 's/^TARGET_MODE=//p' "$_pdir/plugin.conf" | head -1 | tr -d '"')
+    fi
+    _lvl=0
+    [ -f "$CFSS_STATE_DIR/$_pkg.adaptive_level" ] && _lvl=$(cat "$CFSS_STATE_DIR/$_pkg.adaptive_level" 2>/dev/null)
+    case "$_lvl" in 2) echo "power_saver" ;; 1) echo "balanced" ;; *)
+        case "$_tm" in
+            performance) echo "balanced" ;;
+            quality) echo "sustained_high_performance" ;;
+            *) echo "balanced" ;;
+        esac
+    ;; esac
+}
+
+PERF_PROFILE=$(cfss_perf_profile_for_pkg "$PKG")
+COMMON="$COMMON --perf-profile $PERF_PROFILE"
 
 case "${1:-}" in
     probe)

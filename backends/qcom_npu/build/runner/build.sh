@@ -11,3 +11,12 @@ $CC -O2 -fPIE -pie -std=gnu11 \
   qnn_runner.c -o "$OUT/qnn_runner" -ldl -llog -lm
 "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" "$OUT/qnn_runner" || true
 ls -l "$OUT/qnn_runner"
+# HTP backend extensions shim (perf_profile) -- must be built with NDK clang++ (libc++)
+CXX=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++
+$CXX -O2 -shared -fPIC -std=c++17 \
+  -I"$SDK/examples/Genie/Genie/src/qualla/engines/qnn-api" \
+  -I"$SDK/examples/Genie/Genie/src/qualla/engines/qnn-api/IOTensor" \
+  -I"$SDK/include/QNN" -I"$SDK/include/QNN/HTP" -I"$SDK/include/QNN/System" \
+  ext/htp_ext_shim.cpp -o "$OUT/libhtpextshim.so"
+"$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" "$OUT/libhtpextshim.so" || true
+ls -l "$OUT/libhtpextshim.so"
