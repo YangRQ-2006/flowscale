@@ -7,7 +7,7 @@ English | [简体中文](README.md)
 FlowScale is a multi-OS, plugin-driven graphics enhancement module for rooted Android devices. It is designed around a simple idea: use the phone's **Hexagon NPU** for optical flow and lightweight neural super resolution, while keeping system integration safe, reversible, and extensible through per-app plugins and replaceable backends.
 
 <p>
-  <img alt="Version" src="https://img.shields.io/badge/version-0.0.2-blue.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.0.3-blue.svg">
   <img alt="Platform" src="https://img.shields.io/badge/Android-10%2B-3DDC84.svg?logo=android&logoColor=white">
   <img alt="Root" src="https://img.shields.io/badge/root-KernelSU%20%7C%20Magisk-orange.svg">
   <img alt="NPU" src="https://img.shields.io/badge/NPU-Snapdragon%20HTP%20v81-8957e5.svg">
@@ -15,7 +15,7 @@ FlowScale is a multi-OS, plugin-driven graphics enhancement module for rooted An
 </p>
 
 > [!IMPORTANT]
-> **Project status: early development (v0.0.2).**
+> **Project status: early development (v0.0.3).**
 > The QNN/HTP inference backend and the offline `Flow -> warp/blend -> SR` pipeline are verified on a Snapdragon 8 Elite Gen 5 device. The system-level frame capture / overlay presentation pipeline is **not wired yet**, so FlowScale does not change on-screen video or game rendering at this moment. The built-in GameManager downscale baseline is functional today. See [Roadmap](#roadmap).
 
 ---
@@ -123,7 +123,7 @@ Design notes: [`docs/P2_CAPTURE_OVERLAY_DESIGN.md`](docs/P2_CAPTURE_OVERLAY_DESI
 - Temporary KernelSU root, bootloader locked
 - HTP v81 runtime with v79 fallback models
 
-### Measured performance (v0.0.2)
+### Measured performance (v0.0.3)
 
 | Stage | Result | Notes |
 |---|---:|---|

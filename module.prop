@@ -1,7 +1,7 @@
 id=cfss_universal
 name=FlowScale
-version=0.0.2
-versionCode=2
+version=0.0.3
+versionCode=3
 author=YangRQ
 webui=true
 webui.allowjavascript=true

@@ -92,15 +92,10 @@ case "${1:-}" in
             fi
             rm -f "$pf"
         done
-        for _p in /proc/[0-9]*; do
-            [ -r "$_p/cmdline" ] || continue
-            _c=$(tr '\0' ' ' < "$_p/cmdline" 2>/dev/null)
-            case "$_c" in
-                *cfss_universal_qnn_runtime/qnn_runner\ start\ "$PKG"*)
-                    _old=${_p#/proc/}; kill "$_old" 2>/dev/null; sleep 0.3
-                    [ -d "/proc/$_old" ] && kill -9 "$_old" 2>/dev/null
-                    ;;
-            esac
+        for _old in $(ps -A 2>/dev/null | awk -v pkg="$PKG" '/cfss_universal_qnn_runtime\/qnn_runner start/ && index($0, " start " pkg " ") > 0 {print $1}'); do
+            [ -n "$_old" ] || continue
+            kill "$_old" 2>/dev/null; sleep 0.3
+            [ -d "/proc/$_old" ] && kill -9 "$_old" 2>/dev/null
         done
         "$RUN_BIN" start "$PKG" $COMMON --model "$MODEL_SR" --ipc "$QRT/qnn_runner_$PKG.sock"
         rc=$?
@@ -122,18 +117,12 @@ case "${1:-}" in
             fi
             rm -f "$pf"
         done
-        # 兜底：pid 文件丢失时按 cmdline 查找该包对应的 qnn_runner 守护进程
-        for _p in /proc/[0-9]*; do
-            [ -r "$_p/cmdline" ] || continue
-            _c=$(tr '\0' ' ' < "$_p/cmdline" 2>/dev/null)
-            case "$_c" in
-                *cfss_universal_qnn_runtime/qnn_runner\ start\ "$PKG"*)
-                    _pid=${_p#/proc/}
-                    kill "$_pid" 2>/dev/null
-                    sleep 1
-                    [ -d "/proc/$_pid" ] && kill -9 "$_pid" 2>/dev/null
-                    ;;
-            esac
+        # 兜底：pid 文件丢失时用 ps 一次筛出该包对应的 qnn_runner 守护进程（避免遍历 /proc 逐个 fork）
+        for _pid in $(ps -A 2>/dev/null | awk -v pkg="$PKG" '/cfss_universal_qnn_runtime\/qnn_runner start/ && index($0, " start " pkg " ") > 0 {print $1}'); do
+            [ -n "$_pid" ] || continue
+            kill "$_pid" 2>/dev/null
+            sleep 1
+            [ -d "/proc/$_pid" ] && kill -9 "$_pid" 2>/dev/null
         done
         rm -f "$QRT/qnn_runner_$PKG.sock" "$RT/qnn_runner_$PKG.sock" "$RT"/qnn_runner_*.sock 2>/dev/null
         exit 0

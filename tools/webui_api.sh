@@ -408,35 +408,22 @@ cmd_restart_service() {
     # 1) 优先按 pid 文件精确结束
     if [ -f "$CFSS_DATA/service.pid" ]; then
         _old=$(cat "$CFSS_DATA/service.pid" 2>/dev/null)
-        if [ -n "${_old:-}" ] && [ -d "/proc/$_old" ]; then
+        if [ -n "${_old:-}" ] && [ "$_old" != "$$" ] && [ -d "/proc/$_old" ]; then
             kill "$_old" 2>/dev/null
         fi
     fi
-    # 2) 兜底：只匹配“正在运行 service.sh 本身”的进程，避免误杀包含该字符串的命令行
-    for _p in /proc/[0-9]*; do
-        _pid=${_p#/proc/}
+    # 2) 兜底：ps 一次筛出以 service.sh 为最后一个参数的进程，避免误杀包含该字符串的命令行
+    for _pid in $(ps -A 2>/dev/null | awk -v svc="$_svc" '$NF == svc {print $1}'); do
+        [ -n "$_pid" ] || continue
         [ "$_pid" = "$$" ] && continue
         [ "$_pid" = "$PPID" ] && continue
-        [ -r "$_p/cmdline" ] || continue
-        _cmd=$(tr '\0' ' ' < "$_p/cmdline" 2>/dev/null)
-        case "$_cmd" in
-            "sh $_svc "|"busybox sh $_svc "|"/data/adb/ksu/bin/busybox sh $_svc "|"/data/adb/ksu/bin/busybox ash $_svc ")
-                kill "$_pid" 2>/dev/null
-                ;;
-        esac
+        kill "$_pid" 2>/dev/null
     done
     _w=0
     while [ $_w -lt 10 ]; do
         _alive=0
-        for _p in /proc/[0-9]*; do
-            _pid=${_p#/proc/}
-            [ "$_pid" = "$$" ] && continue
-            [ "$_pid" = "$PPID" ] && continue
-            [ -r "$_p/cmdline" ] || continue
-            _cmd=$(tr '\0' ' ' < "$_p/cmdline" 2>/dev/null)
-            case "$_cmd" in
-                "sh $_svc "|"busybox sh $_svc "|"/data/adb/ksu/bin/busybox sh $_svc "|"/data/adb/ksu/bin/busybox ash $_svc ") _alive=1 ;;
-            esac
+        for _pid in $(ps -A 2>/dev/null | awk -v svc="$_svc" '$NF == svc {print $1}'); do
+            [ "$_pid" != "$$" ] && [ "$_pid" != "$PPID" ] && _alive=1
         done
         [ "$_alive" = "0" ] && break
         sleep 0.3
@@ -444,8 +431,13 @@ cmd_restart_service() {
     done
     rm -f "$CFSS_DATA/service.pid" 2>/dev/null
     setsid sh "$_svc" >/dev/null 2>&1 &
-    sleep 1
-    if service_running; then echo "OK=restarted"; else fail "service not running"; fi
+    _w=0
+    while [ $_w -lt 20 ]; do
+        if service_running; then echo "OK=restarted"; return 0; fi
+        sleep 0.5
+        _w=$((_w+1))
+    done
+    fail "service not running"
 }
 
 case "$1" in

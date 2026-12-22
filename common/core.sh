@@ -2,7 +2,7 @@
 # CFSS Universal core library
 # 安全边界：只写 /data/adb/modules/cfss_universal/data 与模块自身目录；不触碰 /system /vendor /boot /props。
 
-CFSS_VERSION="0.0.2"
+CFSS_VERSION="0.0.3"
 CFSS_DATA="${CFSS_DATA:-/data/adb/modules/cfss_universal/data}"
 CFSS_LOG_DIR="$CFSS_DATA/log"
 CFSS_STATE_DIR="$CFSS_DATA/state"
