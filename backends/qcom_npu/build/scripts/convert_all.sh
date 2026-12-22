@@ -13,7 +13,7 @@ export LD_LIBRARY_PATH=$EAIRT/../qairt-deps/libcxx:/opt/python3.12/lib:$LD_LIBRA
 mkdir -p "$WORK/libs" "$WORK/ctx/v79"
 
 echo "== 1. ONNX from trained weights"
-python3 "$ROOT/build/onnx/gen_models.py" --out-dir "$ROOT/build/onnx"
+${PYBIN:-/opt/python3.12/bin/python3} "$ROOT/build/onnx/gen_models.py" --out-dir "$ROOT/build/onnx"
 
 echo "== 2. ONNX -> QNN model libs (x86 host)"
 cd "$WORK"
@@ -52,11 +52,13 @@ import json, sys
 w = sys.argv[1]
 for n in ("sr_x2", "flow"):
     j = json.load(open(f"{w}/ctx/{n}_info.json"))
-    g = j["graphs"][0]
+    jj = j.get("info") or j
+    if not jj.get("graphs"): print(n, "NO GRAPHS in info json"); continue
+    g = (j.get("info") or j)["graphs"][0]
     print(n, "graph", g["info"]["graphName"], [(t["info"]["name"], t["info"]["dimensions"],
           t["info"]["dataType"]) for t in g["info"]["graphInputs"]],
           "->", [(t["info"]["name"], t["info"]["dimensions"]) for t in g["info"]["graphOutputs"]],
-          "socModel", j["socModel"] if "socModel" in j else "?")
+          "socModel", j.get("socModel", jj.get("socModel", "?")))
 PY
 
 echo "== 5. install into models/"

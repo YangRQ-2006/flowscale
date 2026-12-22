@@ -604,6 +604,9 @@ static void usage(void) {
           "               [--shm [--shm-dir dir]] [--flow-scale sx,sy]\n"
           "  --shm         use sr_mem/flow_mem shared memory instead of raw files\n"
           "  --detail <k>  put back k x the SR high frequency after fusion (default 0.5)\n"
+          "  --tau <v>     fixed fusion confidence scale (default: adaptive, 1.2 x mean |SR-warped| clamped to [0.010, 0.060])\n"
+          "  --dump-flow <path>  append every computed flow field (f32, FW x FH x 2 = 128 x 256 x 2 per frame,\n"
+          "                dx then dy, LR pixels, frame order 1..N-1) to <path>; prints per-frame flow stats\n"
           "  --flow-scale  flow units -> LR pixels multiplier (default: W/FW, H/FH = 1,2).\n"
           "                Raise it if warp_resid stays large and psnr_tsr drops below psnr_sr.\n"
           "  --ref         HR ground truth, float32 512x512x3 raw; one per frame (or a single last frame)\n"
@@ -624,7 +627,9 @@ int main(int argc, char** argv) {
   int W = 256, H = 256;
   int synth = 0;
   char flow_scale[64] = {0};
-  float tau = 0.06f, alpha_max = 0.75f, detail = 0.5f;
+  float tau = 0.06f, alpha_max = 0.5f, detail = 0.5f;
+  int tau_set = 0;
+  const char* dump_flow = NULL;
 
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--ipc") && i + 1 < argc) ipc = argv[++i];
@@ -641,7 +646,8 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--shm")) use_shm = 1;
     else if (!strcmp(argv[i], "--shm-dir") && i + 1 < argc) shm_dir = argv[++i];
     else if (!strcmp(argv[i], "--skip-static") && i + 1 < argc) g_cfg_skip_threshold = atof(argv[++i]);
-    else if (!strcmp(argv[i], "--tau") && i + 1 < argc) tau = (float)atof(argv[++i]);
+    else if (!strcmp(argv[i], "--tau") && i + 1 < argc) { tau = (float)atof(argv[++i]); tau_set = 1; }
+    else if (!strcmp(argv[i], "--dump-flow") && i + 1 < argc) dump_flow = argv[++i];
     else if (!strcmp(argv[i], "--alpha-max") && i + 1 < argc) alpha_max = (float)atof(argv[++i]);
     else if (!strcmp(argv[i], "--detail") && i + 1 < argc) detail = (float)atof(argv[++i]);
     else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(); return 0; }
@@ -707,8 +713,9 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
-  printf("frames=%d out=%s tau=%.4f alpha_max=%.2f detail=%.2f skip_static=%.4f\n", nf, out_prefix, tau,
-         alpha_max, detail, g_cfg_skip_threshold);
+  printf("frames=%d out=%s tau=%s alpha_max=%.2f detail=%.2f skip_static=%.4f\n", nf, out_prefix,
+         tau_set ? "fixed" : "adaptive", alpha_max, detail, g_cfg_skip_threshold);
+  if (dump_flow) { FILE* df = fopen(dump_flow, "wb"); if (df) fclose(df); else fprintf(stderr, "warning: cannot write --dump-flow %s\n", dump_flow); }
 
   float* cur_sr = (float*)malloc(hf * sizeof(float));
   float* tsr = (float*)malloc(hf * sizeof(float));
@@ -779,6 +786,20 @@ int main(int argc, char** argv) {
         return 1;
       }
       flow_ms = now_ms() - tf;
+      if (dump_flow) {
+        FILE* df = fopen(dump_flow, "ab");
+        if (df) { fwrite(flow, sizeof(float), (size_t)FW * FH * 2u, df); fclose(df); }
+        double sx_ = 0, sy_ = 0; float dxmn = 1e9f, dxmx = -1e9f, dymn = 1e9f, dymx = -1e9f; int big = 0;
+        for (int i = 0; i < FW * FH; i++) {
+          float a = flow[i * 2], b = flow[i * 2 + 1];
+          sx_ += a; sy_ += b;
+          if (a < dxmn) dxmn = a; if (a > dxmx) dxmx = a;
+          if (b < dymn) dymn = b; if (b > dymx) dymx = b;
+          if (fabsf(a) > 0.5f || fabsf(b) > 0.5f) big++;
+        }
+        printf("flow %d: dx mean=%.4f min=%.3f max=%.3f | dy mean=%.4f min=%.3f max=%.3f | |v|>0.5: %.1f%%\n",
+               n, sx_ / (FW * FH), dxmn, dxmx, sy_ / (FW * FH), dymn, dymx, 100.0 * big / (FW * FH));
+      }
 
       /* --- warp previous TSR + its variance map to current time --- */
       double tw = now_ms();
@@ -804,12 +825,25 @@ int main(int argc, char** argv) {
         dmap[i] = d * (1.0f / 3.0f);
       }
       box_blur(dmap, dloc, btmp, W2, H2, 2);   /* 5x5 local mean absolute difference */
+      /* confidence scale: either the fixed --tau, or adaptive = 1.2 x the mean
+       * |SR - warped| of this frame (clamped to [0.010, 0.060]).  Adaptive keeps
+       * the gate meaningful for both a weak (bilinear) and a strong CNN SR:
+       * a pixel is trusted only when it disagrees clearly less than average. */
+      float tau_eff = tau;
+      if (!tau_set) {
+        double sdm = 0.0; size_t ndm = 0;
+        for (size_t i = 0; i < hp; i++) if (valid[i]) { sdm += dmap[i]; ndm++; }
+        float dmean = ndm ? (float)(sdm / (double)ndm) : 0.0f;
+        tau_eff = 1.2f * dmean;
+        if (tau_eff < 0.010f) tau_eff = 0.010f;
+        if (tau_eff > 0.060f) tau_eff = 0.060f;
+      }
       for (size_t i = 0; i < hp; i++) {
         float w = 0.0f;
         if (valid[i]) {
-          float r = dloc[i] / tau;
+          float r = dloc[i] / tau_eff;
           float conf = 1.0f / (1.0f + r * r);           /* low difference -> trust history */
-          float vr = wvar[i] / (tau * tau);
+          float vr = wvar[i] / (tau_eff * tau_eff);
           conf *= 1.0f / (1.0f + 0.5f * vr);            /* penalise high accumulated variance */
           w = alpha_max * conf;
         }

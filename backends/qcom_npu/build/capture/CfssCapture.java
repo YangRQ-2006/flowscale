@@ -5,14 +5,24 @@
  * frames as PPM. Android 13-17 hidden APIs churn a lot, so this probe tries
  * several strategies in order and logs every step (each wrapped in Throwable):
  *
- *   1. screenshot : android.view.SurfaceControl.screenshot(*) variants (hidden,
+ *   1. screencap  : /system/bin/screencap -p tmp.png + pure-Java PNG decode -> PPM
+ *                   (works on every AOSP ROM as root; THE default on Android 17)
+ *   2. screenshot  : android.view.SurfaceControl.screenshot(*) variants (hidden,
  *                   signature matched dynamically by reflection) -> Bitmap -> PPM
- *   2. screencap  : /system/bin/screencap -p tmp.png + pure-Java PNG decode -> PPM
- *                   (works on every AOSP ROM as root; robust fallback)
- *   3. mirror     : legacy SurfaceControl.createDisplay(name, secure) +
- *                   Transaction.setDisplaySurface/setDisplayProjection/apply into
- *                   an ImageReader virtual display (the "mirror" path the
- *                   real-time pipeline wants; may be unavailable on some ROMs)
+ *                   -- A17 verified: SurfaceControl loads (482 methods) but 0
+ *                   screenshot methods exist; only run when asked explicitly with
+ *                   --method screenshot, never in auto (saves ~200 ms/frame of
+ *                   NoSuchMethodException churn on A17).
+ *   3. screencapture : android.window.ScreenCapture.captureDisplay hidden path
+ *                   -- also 0 tokens on A17, explicit --method screencapture only.
+ *   4. mirror     : legacy SurfaceControl.createDisplay(name, secure) + Transaction
+ *                   hidden path, explicit --method mirror only.
+ *   5. vdisplay   : VirtualDisplay feasibility probe (public
+ *                   DisplayManager.createVirtualDisplay + VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR=16).
+ *                   Sub-probe A: ImageReader surface  -> frames + black check.
+ *                   Sub-probe B: SurfaceTexture surface -> onFrameAvailable count.
+ *                   --method vdisplay (also runs automatically after screencap
+ *                   when --debug is given).
  *
  * Display size query is also multi-strategy (no single hidden API dependency):
  *   DisplayManagerGlobal.getDisplayInfo(id) fields -> DisplayManager public API
@@ -22,7 +32,7 @@
  * Run on device:
  *   CLASSPATH=/data/adb/modules/cfss_universal/backends/qcom_npu/cfss_capture.jar \
  *     app_process /system/bin CfssCapture --out /data/local/tmp/cfss_cap \
- *     --frames 2 --wait-ms 2000 [--method auto|screenshot|screencap|mirror] [--debug]
+ *     --frames 2 --wait-ms 2000 [--method auto|screencap|screenshot|screencapture|mirror|vdisplay] [--debug]
  *   --debug prints every reflection attempt (method table, token lookups, cause
  *   chains), which is how the A17 "0 candidates / no token" cases get diagnosed.
  */
@@ -32,9 +42,13 @@ import android.graphics.PixelFormat;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
+import android.graphics.SurfaceTexture;
+import android.util.DisplayMetrics;
 import android.media.Image;
 import android.media.ImageReader;
 import android.os.Build;
+import android.os.SystemClock;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.view.Display;
@@ -605,6 +619,122 @@ public class CfssCapture {
         return saved;
     }
 
+    /* ------------------- strategy 4: VirtualDisplay + Surface mirror feasibility probe */
+    /* Public API: DisplayManager.createVirtualDisplay(name, w, h, dpi, surface,
+     * VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR = 16).  With AUTO_MIRROR the virtual display
+     * mirrors the default display into the Surface we hand over.  Two surfaces
+     * are probed separately because they answer different questions:
+     *   A) ImageReader  -> can we actually grab pixels (and are they non-black)?
+     *   B) SurfaceTexture -> does a GPU-consumer surface get frames at all
+     *      (onFrameAvailable callback count, no GL needed)? */
+    private static final int VD_AUTO_MIRROR = 16;   /* VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR */
+
+    private static void reportFramePixels(String tag, Image img) {
+        try {
+            Image.Plane p = img.getPlanes()[0];
+            ByteBuffer buf = p.getBuffer();
+            int n = buf.remaining();
+            long sum = 0; int mx = 0; int samples = 0;
+            for (int i = 0; i + 2 < n && samples < 4000; i += Math.max(3, n / 4000)) {
+                int b = buf.get(i) & 255, g = buf.get(i + 1) & 255, r = buf.get(i + 2) & 255;
+                int v = (r * 299 + g * 587 + b * 114) / 1000;
+                sum += v; if (v > mx) mx = v; samples++;
+            }
+            log(tag + " " + img.getWidth() + "x" + img.getHeight() + " rowStride=" + p.getRowStride()
+                    + " pixelStride=" + p.getPixelStride() + " meanLuma=" + (samples > 0 ? sum / samples : -1)
+                    + " maxLuma=" + mx + (mx > 4 ? " (non-black)" : " (BLACK)"));
+        } catch (Throwable t) { log(tag + " pixel read failed: " + t); }
+    }
+
+    private static int probeVirtualDisplay(String out, int waitMs, int width, int height) {
+        int saved = 0;
+        ImageReader reader = null;
+        VirtualDisplay vd = null;
+        HandlerThread ht = null;
+        try {
+            Object ctxObj = systemContext();
+            if (ctxObj == null) { log("vdisplay: no system context"); return 0; }
+            Context ctx = (Context) ctxObj;
+            DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+            if (dm == null) { log("vdisplay: no DisplayManager"); return 0; }
+            int dpi = 320;
+            try { DisplayMetrics m = ctx.getResources().getDisplayMetrics(); if (m != null && m.densityDpi > 0) dpi = m.densityDpi; } catch (Throwable t) { log("vdisplay: dpi default (" + t + ")"); }
+            long deadline = SystemClock.uptimeMillis() + Math.max(waitMs, 1500);
+
+            /* ---- A: ImageReader surface ---- */
+            log("vdisplay A (ImageReader): createVirtualDisplay " + width + "x" + height + " dpi=" + dpi + " flags=AUTO_MIRROR(" + VD_AUTO_MIRROR + ")");
+            ht = new HandlerThread("cfss-vd");
+            ht.start();
+            Handler handler = new Handler(ht.getLooper());
+            reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
+            try {
+                vd = dm.createVirtualDisplay("cfss-vd-probe", width, height, dpi, reader.getSurface(), VD_AUTO_MIRROR);
+                log("vdisplay A: DisplayManager.createVirtualDisplay -> " + (vd == null ? "null" : vd.getClass().getName() + " id=" + vd.getDisplay().getDisplayId()));
+            } catch (Throwable t) {
+                log("vdisplay A: createVirtualDisplay failed: " + chain(t));
+            }
+            if (vd != null) {
+                int frames = 0; long firstMs = -1; long t0 = SystemClock.uptimeMillis();
+                while (SystemClock.uptimeMillis() < deadline && frames < 6) {
+                    Image img = reader.acquireLatestImage();
+                    if (img == null) { Thread.sleep(20); continue; }
+                    try {
+                        if (firstMs < 0) firstMs = SystemClock.uptimeMillis() - t0;
+                        Integer got = null;
+                        frames++;
+                        if (frames == 1) {
+                            String p = ppmPath(out, 0);
+                            Image.Plane pl = img.getPlanes()[0];
+                            int rs = pl.getRowStride(), ps = pl.getPixelStride();
+                            writePpm(pl.getBuffer(), img.getWidth(), img.getHeight(), rs, ps, p);
+                            reportFramePixels("vdisplay A frame " + frames + " -> " + p + ":", img);
+                            saved++;
+                        }
+                    } finally { img.close(); }
+                    Thread.sleep(40);
+                }
+                log("vdisplay A: frames=" + frames + " firstFrameAfterMs=" + firstMs);
+                try { vd.release(); } catch (Throwable t) { log("vdisplay A release: " + t); }
+                vd = null;
+            }
+            try { if (reader != null) { reader.close(); reader = null; } } catch (Throwable ignored) {}
+
+            /* ---- B: SurfaceTexture surface ---- */
+            log("vdisplay B (SurfaceTexture): createVirtualDisplay " + width + "x" + height + " flags=AUTO_MIRROR");
+            final int[] cbCount = {0};
+            final long[] cbFirstMs = {-1};
+            final long tb = SystemClock.uptimeMillis();
+            SurfaceTexture st = new SurfaceTexture(false);
+            st.setOnFrameAvailableListener(new SurfaceTexture.OnFrameAvailableListener() {
+                public void onFrameAvailable(SurfaceTexture surfaceTexture) {
+                    cbCount[0]++;
+                    if (cbFirstMs[0] < 0) cbFirstMs[0] = SystemClock.uptimeMillis() - tb;
+                }
+            }, handler);
+            Surface stSurf = new Surface(st);
+            try {
+                vd = dm.createVirtualDisplay("cfss-vd-st-probe", width, height, dpi, stSurf, VD_AUTO_MIRROR);
+                log("vdisplay B: DisplayManager.createVirtualDisplay -> " + (vd == null ? "null" : "id=" + vd.getDisplay().getDisplayId()));
+            } catch (Throwable t) {
+                log("vdisplay B: createVirtualDisplay failed: " + chain(t));
+            }
+            long endB = SystemClock.uptimeMillis() + Math.min(Math.max(waitMs, 1500), 4000);
+            while (SystemClock.uptimeMillis() < endB && cbCount[0] < 6) Thread.sleep(30);
+            log("vdisplay B: onFrameAvailable count=" + cbCount[0] + " firstCallbackAfterMs=" + cbFirstMs[0]
+                    + (cbCount[0] > 0 ? " (SurfaceTexture receives frames)" : " (no frames on SurfaceTexture)"));
+            try { if (vd != null) { vd.release(); vd = null; } } catch (Throwable t) { log("vdisplay B release: " + t); }
+            try { stSurf.release(); } catch (Throwable ignored) {}
+            try { st.release(); } catch (Throwable ignored) {}
+        } catch (Throwable t) {
+            log("vdisplay probe failed: " + chain(t));
+        } finally {
+            try { if (vd != null) vd.release(); } catch (Throwable ignored) {}
+            try { if (reader != null) reader.close(); } catch (Throwable ignored) {}
+            if (ht != null) ht.quitSafely();
+        }
+        return saved;
+    }
+
     public static void main(String[] args) throws Exception {
         String out = "/data/local/tmp/cfss_cap";
         int frames = 1;
@@ -625,21 +755,35 @@ public class CfssCapture {
         int h = (sz != null) ? sz[1] : 1280;
 
         int saved = 0;
-        if (method.equals("auto") || method.equals("screenshot")) {
-            saved = captureViaSurfaceScreenshot(out, frames, w, h);
-            if (saved == 0) log("screenshot strategy yielded nothing");
+        if (method.equals("auto")) {
+            /* A17: both hidden screenshot paths are dead (0 candidates / no display
+             * token), so auto no longer even tries them -- straight to screencap. */
+            log("auto: screencap only (hidden screenshot / screencapture / mirror disabled; use --method screenshot|screencapture|mirror to force)");
+            saved = captureViaScreencap(out, frames);
+            if (saved == 0) log("screencap strategy yielded nothing");
+            if (DEBUG) {
+                log("auto --debug: running VirtualDisplay mirror probe");
+                probeVirtualDisplay(out, waitMs, w, h);
+            }
         }
-        if (saved == 0 && (method.equals("auto") || method.equals("screencapture"))) {
-            saved = captureViaScreenCapture(out, frames, w, h);
-            if (saved == 0) log("screencapture strategy yielded nothing");
-        }
-        if (saved == 0 && (method.equals("auto") || method.equals("screencap"))) {
+        if (method.equals("screencap")) {
             saved = captureViaScreencap(out, frames);
             if (saved == 0) log("screencap strategy yielded nothing");
         }
-        if (saved == 0 && (method.equals("auto") || method.equals("mirror"))) {
+        if (method.equals("screenshot")) {
+            saved = captureViaSurfaceScreenshot(out, frames, w, h);
+            if (saved == 0) log("screenshot strategy yielded nothing");
+        }
+        if (method.equals("screencapture")) {
+            saved = captureViaScreenCapture(out, frames, w, h);
+            if (saved == 0) log("screencapture strategy yielded nothing");
+        }
+        if (method.equals("mirror")) {
             saved = captureViaMirror(out, frames, waitMs, w, h);
             if (saved == 0) log("mirror strategy yielded nothing");
+        }
+        if (method.equals("vdisplay")) {
+            saved = probeVirtualDisplay(out, waitMs, w, h);
         }
 
         if (saved == 0) {

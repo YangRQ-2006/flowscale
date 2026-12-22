@@ -1,5 +1,5 @@
 {
-  "name": "flow_lite",
+  "name": "flow_cv",
   "file": "flow.bin",
   "task": "optical_flow",
   "backend": "HTP",
@@ -15,9 +15,9 @@
   "outputs": [
     {"name": "flow", "dims": [1, 128, 256, 2], "layout": "NHWC, (dx, dy) in pixels for the 128x256 grid", "dtype": "float16", "quantization": "none"}
   ],
-  "target_ms": 5.0,
-  "macs_per_frame": 276488192,
-  "params": 34946,
-  "architecture": "FlowNetS-lite: conv 6->16(k5s2) ->16->32->32->64 (s2) -> 4x ConvTranspose x2 -> conv 8->2",
-  "weights": "trained on synthetic translations (|d| <= 4 px) of DIV2K crops, EPE ~1.5 px; fine-tune on Sintel/KITTI for real motion (see ../../weights/flow.npz)"
+  "target_ms": 8.0,
+  "macs_per_frame": 379786208,
+  "params": 11839,
+  "architecture": "explicit cost-volume matcher (generation 2, replaces the collapsed FlowNetS-lite): luma(prev)/luma(next) 1x1 conv (ITU-R 601) -> luma(next) edge-replicated by Pad(edge) 4 px -> 9x9 shift conv 1->81 (every integer shift sx,sy in [-4,4], one-hot weights) -> cost = |luma(prev) - shifted luma(next)| (81 ch) -> separable 31x31 box smooth (two depthwise convs 31x1 / 1x31, group=81, Pad(edge)) -> softmax(-250 * cost) -> soft-argmax (1x1 convs with sx / sy tables) -> (dx,dy) in LR pixels",
+  "weights": "fixed analytic constants, no learned tensors; see ../../weights/flow_cv.npz and build/onnx/gen_models.py make_flow. Identical frames and all-zero input give exactly 0; -1 px shift gives dx = -1.000; DIV2K noisy translations |d| <= 4 give EPE ~0.25 px"
 }

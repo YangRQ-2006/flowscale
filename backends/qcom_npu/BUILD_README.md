@@ -17,13 +17,13 @@ backends/qcom_npu/
 ├── models/
 │   ├── sr_x2.bin           # 超分 2×，HTP v81 context binary（graph sr_x2，258 KB）
 │   ├── sr.json             # 输入输出名/dims/dtype/量化/结构说明
-│   ├── flow.bin            # 光流，HTP v81 context binary（graph flow，410 KB）
+│   ├── flow.bin            # 光流（代价体 matcher gen2），HTP v81 context binary（graph flow，1.0 MB）
 │   ├── flow.json
 │   ├── sr_x2_v79.bin       # 可选：v79 兼容版（同图，dsp_arch v79 编译）
 │   └── flow_v79.bin
 ├── weights/                # 训练好的权重（NPZ，键名与 gen_models.py 一致）
-│   ├── sr_x2.npz           # conv1_w/b conv2_w/b conv3_w/b
-│   └── flow.npz            # conv1..5 + deconv0..3
+│   ├── sr_x2.npz           # conv1_w/b conv2_w/b conv3_w/b（训练所得）
+│   └── flow_cv.npz         # 固定解析常量（la_w / shift_w / beta / radius / smooth），无训练权重
 ├── runtime/                # aarch64 运行库 + Hexagon skel
 │   ├── libQnnHtp.so, libQnnSystem.so, libQnnHtpNetRunExtensions.so
 │   ├── libQnnHtpV81Stub.so, libQnnHtpV79Stub.so
@@ -45,19 +45,23 @@ backends/qcom_npu/
 | 模型 | graph | 输入 | 输出 | dtype | params | MACs/帧 | 目标 |
 |---|---|---|---|---|---|---|---|
 | SR 2× | `sr_x2` | `image` 1×256×256×3 NHWC | `out_image` 1×512×512×3 | FP16 无量化 | 8 484 | 556.0 M | <10 ms/tile |
-| Flow | `flow` | `frames` 1×128×256×6（前帧 RGB ‖ 后帧 RGB） | `flow` 1×128×256×2，(dx,dy) 像素 | FP16 无量化 | 34 946 | 276.5 M | <5 ms/帧 |
+| Flow | `flow` | `frames` 1×128×256×6（前帧 RGB ‖ 后帧 RGB） | `flow` 1×128×256×2，(dx,dy) 像素 | FP16 无量化 | 11 839 | 379.8 M | <12 ms/帧 |
 
 **SR 结构**：残差形式 `out = bilinear2x(image) + PixelShuffle_2(conv3×3: 3→24→24→12)`。
 - 双线性基座在图内（`ResizeBilinear`，half_pixel，即 align_corners=False），残差分支只学细节，所以输出**永远不会低于双线性基线**，训练也更快收敛。
 - 输入按 NHWC 喂 FP16 raw；输出 0..1 浮点，边缘可能轻微越界，host 侧 clamp 即可。
 
-**Flow 结构**：FlowNetS-lite，conv 6→16(k5s2)→32→32→64(s2) 后接 4 个 ConvTranspose ×2 回到 128×256，末层 conv 8→2。
+**Flow 结构（第六轮起，代价体 gen 2）**：显式代价体匹配器（无学习权重，常量见 `weights/flow_cv.npz`）。
+`luma(prev)` / `luma(next)` 1×1 conv（ITU-R 601 系数）→ `luma(next)` 先 `Pad(edge)` 4 px → 9×9 移位 conv 1→81（覆盖 sx,sy∈[−4,4] 的全部 81 个整数位移，one-hot 核）→
+`cost = |luma(prev) − shift(luma(next))|`（81 通道）→ 可分离 31×31 盒滤波（两个 depthwise conv 31×1、1×31，group=81，各自先 `Pad(edge)`）→
+`softmax(−250·cost)` → soft-argmax（1×1 conv 乘 sx / sy 表）→ `(dx,dy)`（LR 像素单位）。
+旧 FlowNetS-lite（34 946 参数，6 通道 conv 堆、无匹配层）训练后塌缩成常数预测器（任何输入都输出 dy≈−0.10，EPE≈1.5 px），第六轮已整体替换并从 `weights/` 删除。
 
 ## 权重来源与精度
 
 - 训练脚本：`train_lite.py`（在仓库根，依赖 torch CPU）；数据：DIV2K 100 张 HR 验证集，随机 64×64 LR patch，L1 损失，Adam+cosine。
 - SR 与双线性/双三次基线在同一批 512×512 裁片上对比，PSNR 见 `weights/psnr.txt`。
-- Flow 用 DIV2K 裁片做**合成平移**监督（|d| ≤ 4 px），EPE ≈ 1.5 px；它是“能跑、方向对”的演示模型，真实运动需要拿 Sintel/KITTI 微调（同一份 npz 键名，换数据即可）。
+- Flow gen 2 为解析构造，无需训练：同帧输入/全零输入输出 0（逐像素 ≤0.0008，fp16 舍入），−1 px 平移 → dx=−1.000；DIV2K 加噪（σ=0.012）随机平移 |d|≤4 的 EPE ≈ 0.25 px。
 - 两个模型都是**演示级**：参数量按“单帧 SR <10 ms”倒推出来的，追求的是成本与链路打通，不是 SOTA 画质。
 
 ## 设备侧用法
@@ -567,3 +571,121 @@ $M/cfss_offline --ipc $SOCK --dir /data/local/tmp/seq8 --out /data/local/tmp/seq
 CLASSPATH=$M/cfss_capture.jar app_process /system/bin CfssCapture \
   --out /data/local/tmp/cap --frames 1 --debug
 ```
+
+
+---
+
+## 第六轮（按 `README_第五轮实测与修复指令.md`）
+
+第五轮实测确认通过：IPC 快速路径（`sr_mem` 1.9–2.5 ms、`flow_mem` 0.47–0.54 ms）、`cfss_gpu` 数值一致（66.65 dB / max_abs_diff 0.00225）、`cfss_capture --debug` 确认 A17 上 hidden 截图全部不可用。
+本轮三条：**P0 Flow 模型输出与输入无关**、`cfss_offline --dump-flow`、`cfss_capture` 关 hidden 分支 + VirtualDisplay 探针。
+
+### 1. P0：Flow 退化 bug（已定位并整体替换模型）
+
+**根因**：不是 QNN 转换的问题，是旧 FlowNetS-lite **没学会**。
+- `weights/flow.npz` 权重 std 0.03–0.06，与 PyTorch 默认 Kaiming 初始化完全一致（`train.log` 里 flow 的 loss 一直在 1–3.8 抖动）；
+- 用 onnxruntime 直接跑旧的 `flow.onnx`：零输入和随机输入都输出 dx mean −0.0002 / dy mean −0.1069，std 0.0013；
+- 复跑旧 `train_lite.py` 的 FlowLite 400 it 仍不收敛：纯 conv 堆在 6 通道输入上无法自己学出匹配，退化成常数预测器（EPE≈1.5 px）。
+
+**修复**：`build/onnx/gen_models.py` 的 `make_flow()` 改成**显式代价体（cost volume）+ soft-argmax** 的解析匹配器（图名 `flow_cv`，I/O 名、dims 不动）：
+
+```
+frames [1,6,128,256]  (prev RGB | next RGB, 与之前相同)
+  -> Conv 1x1：分别得到 luma(prev)、luma(next)（0.299/0.587/0.114）
+  -> Pad(edge) 4 px + Conv 9x9（1 -> 81，每个候选 (sx,sy)∈[-4,4]^2 一个 one-hot 核）
+     即 81 个整数位移后的 luma(next)
+  -> cost = |luma(prev) - shifted|            [1,81,128,256]
+  -> 可分离 31x31 盒滤波：Pad(edge) + Conv 31x1 (group=81) -> Pad(edge) + Conv 1x31 (group=81)
+  -> logits = -250 * cost -> Softmax(axis=1) -> soft-argmax（Conv1x1 乘 sx / sy 表）
+  -> Concat -> flow [1,2,128,256]（LR 像素单位）
+```
+
+关键点：
+- **`Pad(mode="edge")`**（ops 集 13，pads 作为 int64 初始化器输入；QNN HTP v81/v79 均可转换）——移位卷积和盒滤波都不再看到零填充边界：
+  同帧输入在**整个画面**（含四边）给 0，全零输入输出 0；之前用「border_mask 硬置 0」的版本正是靠这条边带掉 2–4 dB。`border_mask` 已删除。
+- 常量：`CV_R=4`、`CV_BETA=250`、`CV_SMOOTH=31`；参数 11 839（全是解析常量），MACs ≈ 380 M/帧（旧模型 276.5 M）。`weights/flow_cv.npz` 只是把这几个数写出来备查，**flow 图不再读任何训练权重**（旧的 `weights/flow.npz` 已删除）。
+- onnxruntime 验证（`gen_models.py verify()`，opset 13）：
+  - 全零输入 → `|max| = 0.0`
+  - 同帧 → `|max| = 0.0008`（fp32 softmax 舍入，远小于 0.02 门槛）
+  - −1 px x 平移 → `dx = −1.000, dy = 0.000`
+  - seq8 `lr_frame0→1`（256×256 垂直双线性降到 128×256）：`dx=0.83, dy=0.46`（真值 +1.0 / +0.5 网格 px，符号约定与 warp 一致：`warped(x)=prev(x−d)`）
+  - DIV2K 噪声（σ=0.012）随机平移 |d|≤4：EPE ≈ 0.25 px
+
+**QNN context binary 已重转（v81 + v79）**：`models/flow.bin` 1 037 288 B（graph `flow`，frames [1,128,256,6] fp16 → flow [1,128,256,2] fp16，dspArch 81），`models/flow_v79.bin` 1 029 096 B；`models/flow.json` 已改为 `flow_cv` 描述。`sr_x2.bin` 未变（转换脚本重跑后字节相同）。
+
+### 2. `cfss_offline`：融合门限改为自适应 + `--dump-flow`
+
+新 flow 把整帧 warp 残差从 0.026（旧退化流）降到 0.0126（interior），但逐像素看：中间区 TSR 比 SR 高 +1.5–2 dB，**静止 HUD 小块（HR 24..140 × 400..448）和运动边界处**因 31×31 盒窗把静止/运动两种代价混在一起，flow 偏差仍大（dloc 0.03–0.12）；固定 `tau=0.06` 时这些像素照样拿 0.5+ 的权重 → 整帧平均只有 +0.39 dB。**根因是门限而不是 flow 本身**：局部 |SR−warped| 必须跟“本帧整体对齐水平”比，而不是跟固定 0.06 比。
+
+- `--alpha-max` 默认 0.75 → **0.50**。
+- `--tau` 默认改为**自适应**：`tau_eff = clamp(1.2 × mean(|SR − warped| 的 valid 像素), 0.010, 0.060)`；显式传 `--tau v` 则仍用固定值。header 打印 `tau=adaptive alpha_max=0.50`。
+- 新增 **`--dump-flow <path>`**：把每对相邻帧（n=1..N−1）算出的 flow 场按帧顺序追加写入 `<path>`（float32，每帧 128×256×2 = 262 144 B，先 dx 平面后 dy 平面，LR 像素单位，8 帧共 1 835 008 B），同时逐帧打印统计：
+  ```
+  flow 1: dx mean=0.7445 min=-2.815 max=3.481 | dy mean=0.4286 min=-0.736 max=1.820 | |v|>0.5: 84.9%
+  ```
+- 宿主机 mock（bilinear SR + 新 flow.onnx，8 帧 seq8，`--detail 0.5`）：
+
+| 配置 | `psnr_gain_ref_avg` | 备注 |
+|---|---|---|
+| 旧 flow（第五轮） | −2.45 dB | 退化模型 |
+| 新 flow + 旧默认（tau 0.06, alpha 0.75） | +0.388 dB | 中间区 +1.5–2 dB，HUD/边界掉 2–4 dB |
+| 新 flow + **自适应 tau + alpha 0.50**（本轮默认） | **+1.935 dB** | 每帧 +1.91 … +2.24；warp_resid 0.0126–0.0169；`warp_ms_avg` 13.9 ms |
+| 对照：理想恒定流（mock `MOCK_FLOW_FIX=1,0.5`，旧默认） | +1.859 dB | 第五轮参考值 |
+
+逐帧：f1 35.350 / f2 35.514 / f3 35.524 / f4 35.507 / f5 35.510 / f6 35.512 / f7 35.495（psnr_sr ≈ 33.27）。
+
+### 3. `cfss_capture.jar`：auto 只走 screencap + VirtualDisplay 镜像可行性探针
+
+- **`--method auto` 现在只做 `screencap`**：不再先试 hidden 的 `SurfaceControl.screenshot`（0 candidates）和 `ScreenCapture.captureDisplay`（无 display token），省掉每帧 ~200 ms 的 `NoSuchMethodException` 异常开销；启动日志写 `auto: screencap only (hidden screenshot / screencapture / mirror disabled; use --method screenshot|screencapture|mirror to force)`。hidden 三条路径代码保留，只有显式 `--method screenshot|screencapture|mirror` 才会跑。
+- **新增 `--method vdisplay`**（`--debug` 下 auto 跑完 screencap 后也会自动探一次）——用**公开 API** 验证实时化路线是否可行：
+  1. `DisplayManager.createVirtualDisplay("cfss-vd-probe", w, h, dpi, ImageReader.getSurface(), 16 /* AUTO_MIRROR */)`（宽高/DPI 取自 `queryDisplaySize()` 与 `DisplayMetrics.densityDpi`）→ 轮询 `ImageReader.acquireLatestImage()`，打印 `frames=<N> firstFrameAfterMs=<t>`，首帧存 `--out` 的 PPM 并打印 `meanLuma / maxLuma`（判是否黑帧）；结束时 `VirtualDisplay.release()`。
+  2. 同上换成 `SurfaceTexture` 作为 consumer：只统计 `onFrameAvailable` 回调次数与首帧回调延迟（`onFrameAvailable count=N firstCallbackAfterMs=t`），不需要 GL。
+  3. 每步都有独立 `try/catch` + cause 链日志；失败不会影响 screencap 的帧。
+- 期望：`vdisplay A frames>0 (non-black)` → 实时镜像可行、下一轮可直接替换 screencap；若 `createVirtualDisplay` 抛 `SecurityException` 或长期 `frames=0`，则说明该 ROM 不给 app_process 镜像权限，需换方案（如 SurfaceFlinger 权限 / `screenrecord` 流 / GPU 直读）。
+
+### 4. 本轮改动的文件
+
+| 文件 | 改动 |
+|---|---|
+| `build/onnx/gen_models.py` | `make_flow()` 重写为代价体图（Pad(edge)+移位 conv+盒滤波+softmax+soft-argmax）；新增 `save_flow_weights("flow_cv.npz")`；`verify()` 改 flow 三条断言 |
+| `build/onnx/flow.onnx` | 重新生成（48 648 B） |
+| `weights/flow_cv.npz` / `weights/README.md` / `weights/psnr.txt` | 新常量文件 + 说明；`weights/flow.npz`（旧退化权重）删除 |
+| `models/flow.bin` / `flow_v79.bin` / `flow.json` | 重转的 v81/v79 context binary + 新描述 |
+| `build/scripts/convert_all.sh` | gen_models 用 `/opt/python3.12/bin/python3`（避开 qairt-py 的 numpy 2/onnxruntime 冲突）；QNN info json 兼容 `info.graphs` 结构 |
+| `pipeline/cfss_offline.c` → `cfss_offline` | 自适应 tau、`--alpha-max` 默认 0.50、`--dump-flow` |
+| `build/capture/CfssCapture.java` → `cfss_capture.jar` | auto 只走 screencap；新增 `--method vdisplay` 探针 |
+
+版本号仍为 `0.0.6`；`backend.sh` 契约、`models/*.bin` 的 graph 名与 I/O 名均未变。
+
+### 5. 设备侧验收（第六轮）
+
+```sh
+M=/data/adb/modules/cfss_universal/backends/qcom_npu
+SOCK=/data/local/tmp/cfss_qnn_state/com.miui.player/qnn_runner_com.miui.player.sock   # 按包名替换
+dd if=/dev/zero of=/data/local/tmp/z.raw bs=786432 count=1 2>/dev/null    # 全零 flow 输入 128x256x6 f32
+
+# 0) 覆盖后必须删缓存重同步
+rm -rf /data/local/tmp/cfss_universal_qnn_runtime
+$M/backend.sh start com.miui.player
+
+# 1) P0：flow 与输入是否相关（要求：全零 → |v|<0.02；同帧 → ~0；−1px → dx≈−1）
+printf 'flow /data/local/tmp/z.raw /data/local/tmp/fz.raw\n' | nc -U $SOCK
+od -An -t f4 -N 16 /data/local/tmp/fz.raw          # 应为 0 0 0 0（近 0）
+# 同帧 / 平移用例沿用第五轮的 seq8 lr_frame0→0 / lr_frame0→1（拼 6 通道 flow 输入）
+printf 'flow /data/local/tmp/low_same.raw /data/local/tmp/fs.raw\n' | nc -U $SOCK
+od -An -t f4 -N 16 /data/local/tmp/fs.raw          # ~0
+# 提示：--dump-flow 需要 cfss_offline 自己组 flow 输入，直接看统计更省事（见 2）
+
+# 2) 时序增益 + flow 场转储（要求 psnr_gain_ref_avg > 0）
+$M/cfss_offline --ipc $SOCK --dir /data/local/tmp/seq8 --out /data/local/tmp/seq_out \
+  --detail 0.5 --dump-flow /data/local/tmp/seq8_flow.bin \
+  --ref "$(ls /data/local/tmp/seq8/hr_frame*.raw | sort -V | tr '\n' ',' | sed 's/,$//')"
+ls -l /data/local/tmp/seq8_flow.bin                # 7 帧 × 262144 B = 1835008 B
+
+# 3) 采集：auto 只走 screencap；--debug 附带 VirtualDisplay 探针
+CLASSPATH=$M/cfss_capture.jar app_process /system/bin CfssCapture \
+  --out /data/local/tmp/cap --frames 1 --debug
+# 只看探针：CLASSPATH=$M/cfss_capture.jar app_process /system/bin CfssCapture --out /data/local/tmp/cap --frames 1 --method vdisplay
+```
+
+设备上要重点回报：`flow` 全零/同帧/平移三个用例的数值、`cfss_offline` 的每帧 `flow` 统计行与 `psnr_gain_ref_avg`、以及 `vdisplay A/B` 两段日志（`frames=` / `meanLuma=` / `onFrameAvailable count=`）。
