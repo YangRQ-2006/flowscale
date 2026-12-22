@@ -373,3 +373,32 @@ FlowScale 是独立项目，与 NVIDIA、AMD、高通、小米以及 ChronoFlow 
   - **永久 Root**：执行普通系统重启。
 - 检测依据：`ro.boot.flash.locked=1` / `verifiedbootstate=green|red` 或运行时 kernelsu LKM 无持久启动补丁。
 - 命令行：`sh /data/adb/modules/cfss_universal/tools/cfss.sh reboot`（`--dry-run` 仅显示将执行的命令）。
+
+---
+
+## 系统视频增强白名单（VPP FRC / AIS / DVE）
+
+HyperOS / MIUI 的视频超帧、超分、画质增强由 `vendor.xiaomi.hardware.videoservice` 根据
+`/data/vendor/video/videobox.json` 中的白名单决定是否对某个应用生效。默认白名单包含 B 站
+（`tv.danmaku.bili`）、爱奇艺、优酷等，但**不包含抖音**（`com.ss.android.ugc.aweme`）与抖音极速版
+（`com.ss.android.ugc.livelite`），这就是视频工具箱的“超帧/超画”对抖音没效果的原因。
+
+FlowScale 提供了可回滚的白名单独热工具：
+
+```sh
+# 查看某个应用是否在白名单
+sh /data/adb/modules/cfss_universal/tools/cfss.sh videobox status com.ss.android.ugc.aweme
+
+# 手动加入白名单（自动备份原文件到 data/backup/videobox.json.orig 并重启 videoservice）
+sh /data/adb/modules/cfss_universal/tools/cfss.sh videobox apply com.ss.android.ugc.aweme
+
+# 还原白名单
+sh /data/adb/modules/cfss_universal/tools/cfss.sh videobox revert
+```
+
+- 只修改 `/data/vendor/video/videobox.json` 这一份运行数据，不改 `/system` `/vendor` 分区。
+- 首次修改前自动备份原文件；`revert` 可完整还原。
+- WebUI 中视频插件详情页会显示「系统视频增强白名单」状态并提供「加入」按钮；
+  「设置」页可关闭 `系统视频增强白名单` 自动加入。
+- 视频插件应用时若 `VIDEOBOX_PATCH=1`，会自动把该应用加入 FRC/AIS/DVE 三个白名单并重启 videoservice。
+- 重启后若系统云端配置覆盖了该文件，可在应用重新进入前台时自动再次加入；也可手动 `videobox apply`。

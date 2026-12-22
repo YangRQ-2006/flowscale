@@ -41,6 +41,7 @@ cfss_load_config() {
     ALLOW_INJECTION=0
     OVERRIDE_EXISTING_GAME_MODE=0
     POLL_INTERVAL=3
+    VIDEOBOX_PATCH=1
     [ -f "$CFSS_CONFIG" ] && . "$CFSS_CONFIG"
     case "$POLL_INTERVAL" in
         ''|*[!0-9]*) POLL_INTERVAL=3 ;;
@@ -319,6 +320,14 @@ cfss_apply_package() {
         # 视频应用不使用 GameManager 降采样基线；若之前残留则还原
         FEATURE_BASELINE=0
         cfss_revert_baseline "$_pkg"
+        # 把视频应用加入 HyperOS 视频增强白名单（VPP FRC/AIS/DVE），让系统视频超帧/超分对其生效
+        if [ "$VIDEOBOX_PATCH" = "1" ] && [ "$FEATURE_SUPERRES" = "1" -o "$FEATURE_FRAMEGEN" = "1" ]; then
+            if ! sh "$CFSS_MODULE_DIR/tools/videobox.sh" check "$_pkg" >/dev/null 2>&1; then
+                sh "$CFSS_MODULE_DIR/tools/videobox.sh" apply "$_pkg" >/dev/null 2>&1 \
+                    && cfss_log "videobox whitelist updated for $_pkg" \
+                    || cfss_log "videobox whitelist update failed for $_pkg"
+            fi
+        fi
     else
         cfss_apply_baseline "$_pkg"
     fi

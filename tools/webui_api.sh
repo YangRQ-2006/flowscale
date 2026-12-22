@@ -67,6 +67,15 @@ emit_plugins() {
         echo "RAY_TRACING_MODE=$RAY_TRACING_MODE"
         echo "VIDEO_FULLSCREEN_ONLY=$VIDEO_FULLSCREEN_ONLY"
         echo "VIDEO_KEEP_UI=$VIDEO_KEEP_UI"
+        if [ "$PLUGIN_TYPE" = "video" ]; then
+            if sh "$CFSS_MODULE_DIR/tools/videobox.sh" check "$PACKAGE" >/dev/null 2>&1; then
+                echo "VIDEOBOX_WHITELISTED=1"
+            else
+                echo "VIDEOBOX_WHITELISTED=0"
+            fi
+        else
+            echo "VIDEOBOX_WHITELISTED=0"
+        fi
         echo "ANTICHEAT_INJECTION=$ALLOW_ANTICHEAT_INJECTION"
         echo "ENGINE=$ENGINE"
         echo "GAME_MODE=$_gm"
@@ -128,6 +137,20 @@ cmd_reboot_system() {
     fi
 }
 
+cmd_videobox_apply() {
+    _pkg="$1"
+    case "$_pkg" in ''|*[!A-Za-z0-9._]*|.*) fail "invalid package" ;; esac
+    _out=$(sh "$CFSS_MODULE_DIR/tools/videobox.sh" apply "$_pkg" 2>&1)
+    _rc=$?
+    echo "$_out"
+    [ "$_rc" = "0" ] || fail "videobox apply failed"
+}
+
+cmd_videobox_revert() {
+    _out=$(sh "$CFSS_MODULE_DIR/tools/videobox.sh" revert 2>&1)
+    echo "$_out"
+}
+
 cmd_bench() {
     # 短时离线跑分：启动临时守护进程，跑一次 Flow + warp + SR，清理临时文件
     cfss_ensure_dirs
@@ -173,6 +196,7 @@ cmd_state() {
     echo "ALLOW_INJECTION=$ALLOW_INJECTION"
     echo "OVERRIDE_EXISTING_GAME_MODE=$OVERRIDE_EXISTING_GAME_MODE"
     echo "POLL_INTERVAL=$POLL_INTERVAL"
+    echo "VIDEOBOX_PATCH=$VIDEOBOX_PATCH"
     echo "FOREGROUND=$(cfss_fg_pkg)"
     if service_running; then echo "SERVICE_RUNNING=1"; else echo "SERVICE_RUNNING=0"; fi
     _rm=$(sh "$CFSS_MODULE_DIR/tools/reboot.sh" --dry-run 2>/dev/null | sed -n 's/^MODE=//p' | head -1)
@@ -192,7 +216,7 @@ cmd_set_global() {
     _k="$1"
     _v="$2"
     case "$_k" in
-        ENABLE_BASELINE|ENABLE_BACKENDS|ALLOW_INJECTION|OVERRIDE_EXISTING_GAME_MODE)
+        ENABLE_BASELINE|ENABLE_BACKENDS|ALLOW_INJECTION|OVERRIDE_EXISTING_GAME_MODE|VIDEOBOX_PATCH)
             case "$_v" in 0|1) ;; *) fail "invalid $_k value" ;; esac
             ;;
         POLL_INTERVAL)
@@ -209,6 +233,7 @@ cmd_set_global() {
         ALLOW_INJECTION) ALLOW_INJECTION="$_v" ;;
         OVERRIDE_EXISTING_GAME_MODE) OVERRIDE_EXISTING_GAME_MODE="$_v" ;;
         POLL_INTERVAL) POLL_INTERVAL="$_v" ;;
+        VIDEOBOX_PATCH) VIDEOBOX_PATCH="$_v" ;;
     esac
     {
         echo "# FlowScale 全局配置（由 WebUI 或手动编辑，修改后下一轮轮询生效）"
@@ -217,6 +242,7 @@ cmd_set_global() {
         echo "ALLOW_INJECTION=$ALLOW_INJECTION"
         echo "OVERRIDE_EXISTING_GAME_MODE=$OVERRIDE_EXISTING_GAME_MODE"
         echo "POLL_INTERVAL=$POLL_INTERVAL"
+        echo "VIDEOBOX_PATCH=$VIDEOBOX_PATCH"
     } > "$CFSS_CONFIG.tmp" && mv "$CFSS_CONFIG.tmp" "$CFSS_CONFIG"
     echo "OK=$_k=$_v"
 }
@@ -395,6 +421,8 @@ case "$1" in
     logs) cmd_logs "$2" ;;
     probe-npu) cmd_probe_npu ;;
     bench) cmd_bench ;;
+    videobox-apply) cmd_videobox_apply "$2" ;;
+    videobox-revert) cmd_videobox_revert ;;
     reboot-system) cmd_reboot_system ;;
     restart-service) cmd_restart_service ;;
     *) fail "unknown command" ;;

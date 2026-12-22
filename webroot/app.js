@@ -379,6 +379,11 @@
       switchHtml('plugin-feature', 'data-pkg="' + esc(pkg) + '" data-key="VIDEO_FULLSCREEN_ONLY"', p.VIDEO_FULLSCREEN_ONLY === '1', false) + '</div>';
     html += '<div class="row"><div class="row-main"><div class="row-title">保留 UI 层</div><div class="row-sub">保留文字/按钮/弹幕，由后端按 hud_masks 保护</div></div>' +
       switchHtml('plugin-feature', 'data-pkg="' + esc(pkg) + '" data-key="VIDEO_KEEP_UI"', p.VIDEO_KEEP_UI === '1', false) + '</div>';
+    var inWl = p.VIDEOBOX_WHITELISTED === '1';
+    html += '<div class="row"><div class="row-main"><div class="row-title">系统视频增强白名单</div>' +
+      '<div class="row-sub">HyperOS 视频超帧/超分（VPP FRC/AIS/DVE）仅对白名单应用生效；加入后系统原生视频增强即可对该应用工作</div></div>' +
+      '<span class="badge ' + (inWl ? 'ok' : 'warn') + '">' + (inWl ? '已加入' : '未加入') + '</span>' +
+      (inWl ? '' : '<button type="button" class="btn primary small" data-action="videobox-apply" data-pkg="' + esc(pkg) + '">加入</button>') + '</div>';
     html += '<div class="row"><div class="row-main"><div class="row-title">目标档位</div><div class="row-sub">后端读取的画质/性能偏好</div></div></div>';
     html += '<div class="card-pad" style="padding-top:0">' +
       segHtml('plugin-seg', 'data-pkg="' + esc(pkg) + '" data-key="TARGET_MODE"', MODE_OPTS, p.TARGET_MODE) + '</div>';
@@ -516,6 +521,8 @@
       switchHtml('global-toggle', 'data-key="ALLOW_INJECTION"', st.ALLOW_INJECTION === '1', false) + '</div>';
     html += '<div class="row"><div class="row-main"><div class="row-title">覆盖已有游戏模式</div><div class="row-sub">强制覆盖你手动设置的 custom 模式</div></div>' +
       switchHtml('global-toggle', 'data-key="OVERRIDE_EXISTING_GAME_MODE"', st.OVERRIDE_EXISTING_GAME_MODE === '1', false) + '</div>';
+    html += '<div class="row"><div class="row-main"><div class="row-title">系统视频增强白名单</div><div class="row-sub">启用视频插件时自动把应用加入 HyperOS VPP 白名单（可随时还原）</div></div>' +
+      switchHtml('global-toggle', 'data-key="VIDEOBOX_PATCH"', st.VIDEOBOX_PATCH === '1', false) + '</div>';
     html += '<div class="row"><div class="row-main"><div class="row-title">前台轮询间隔</div><div class="row-sub">1–30 秒</div></div>' +
       stepperHtml('global-step', 'data-key="POLL_INTERVAL"', st.POLL_INTERVAL, 1, 30, 's') + '</div>';
     html += '</div>';
@@ -784,6 +791,14 @@
             openPkg = p;
             reload();
           }
+        });
+      });
+    } else if (action === 'videobox-apply') {
+      busyRun(function () {
+        return api('videobox-apply ' + shq(pkg)).then(function (r) {
+          if (!r.ok) { showSheet('加入失败', r.out || r.err || '未知错误'); return; }
+          toast('已加入系统视频增强白名单');
+          reload();
         });
       });
     } else if (action === 'probe-npu') {

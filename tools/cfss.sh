@@ -127,6 +127,10 @@ case "$1" in
         shift
         sh "$CFSS_MODULE_DIR/tools/reboot.sh" "$@"
         ;;
+    videobox)
+        shift
+        sh "$CFSS_MODULE_DIR/tools/videobox.sh" "$@"
+        ;;
     help|-h|--help)
         print_status
         ;;

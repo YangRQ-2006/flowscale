@@ -394,3 +394,22 @@ Project code is licensed under the [MIT License](LICENSE). Third-party component
   - **Permanent root**: performs a normal system reboot.
 - Detection uses `ro.boot.flash.locked=1`, `verifiedbootstate=green|red`, or a runtime kernelsu LKM without a persistent boot patch.
 - CLI: `sh /data/adb/modules/cfss_universal/tools/cfss.sh reboot` (add `--dry-run` to print the command).
+
+---
+
+## System video enhancement whitelist (VPP FRC / AIS / DVE)
+
+HyperOS/MIUI decides whether video frame generation, super resolution and visual enhancement apply to an app using the whitelist in `/data/vendor/video/videobox.json`. By default it includes Bilibili (`tv.danmaku.bili`), iQiyi, Youku, etc., but **not Douyin** (`com.ss.android.ugc.aweme`) or Douyin Lite (`com.ss.android.ugc.livelite`) — which is why the stock Video Toolbox "super frame / super picture" has no visible effect on Douyin.
+
+FlowScale provides a reversible whitelist helper:
+
+```sh
+sh /data/adb/modules/cfss_universal/tools/cfss.sh videobox status com.ss.android.ugc.aweme
+sh /data/adb/modules/cfss_universal/tools/cfss.sh videobox apply com.ss.android.ugc.aweme
+sh /data/adb/modules/cfss_universal/tools/cfss.sh videobox revert
+```
+
+- Only touches runtime data `/data/vendor/video/videobox.json`; no system/vendor partition changes.
+- Original file is backed up to `data/backup/videobox.json.orig` before first change; `revert` restores it.
+- WebUI video plugin page shows the whitelist status and an "Add" button; the Settings tab has a global toggle.
+- With `VIDEOBOX_PATCH=1`, applying a video plugin automatically adds the package to FRC/AIS/DVE lists and restarts videoservice.
