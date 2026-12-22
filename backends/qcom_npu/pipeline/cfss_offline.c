@@ -61,23 +61,6 @@ static float sample_bilinear(const float* img, int w, int h, float x, float y, i
   return a * (1.0f - fy) + b * fy;
 }
 
-static float sample_bilinear1(const float* img, int w, int h, float x, float y) {
-  float x0 = floorf(x), y0 = floorf(y);
-  float fx = x - x0, fy = y - y0;
-  int ix = (int)x0, iy = (int)y0;
-  int ix0 = ix < 0 ? 0 : (ix >= w ? w - 1 : ix);
-  int ix1 = ix + 1 < 0 ? 0 : (ix + 1 >= w ? w - 1 : ix + 1);
-  int iy0 = iy < 0 ? 0 : (iy >= h ? h - 1 : iy);
-  int iy1 = iy + 1 < 0 ? 0 : (iy + 1 >= h ? h - 1 : iy + 1);
-  float p00 = img[(size_t)iy0 * (size_t)w + (size_t)ix0];
-  float p10 = img[(size_t)iy0 * (size_t)w + (size_t)ix1];
-  float p01 = img[(size_t)iy1 * (size_t)w + (size_t)ix0];
-  float p11 = img[(size_t)iy1 * (size_t)w + (size_t)ix1];
-  float a = p00 * (1.0f - fx) + p10 * fx;
-  float b = p01 * (1.0f - fx) + p11 * fx;
-  return a * (1.0f - fy) + b * fy;
-}
-
 /* bilinear resize from src(w,h) to dst(dw,dh) with pixel-center mapping */
 static void resize_bilinear(const float* src, int w, int h, float* dst, int dw, int dh) {
   for (int y = 0; y < dh; y++) {
@@ -333,6 +316,28 @@ static int legacy_two_frame(const char* ipc, const char* prev_path, const char* 
  * time  ->  variance/confidence-gated fusion with SR_N  ->  TSR_N.             */
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+/* single-channel bilinear (for the 1-channel variance map; index y*w+x) */
+static float get_px1(const float* img, int w, int h, int x, int y) {
+  if (x < 0) x = 0;
+  if (x >= w) x = w - 1;
+  if (y < 0) y = 0;
+  if (y >= h) y = h - 1;
+  return img[(size_t)y * (size_t)w + (size_t)x];
+}
+
+static float sample_bilinear1(const float* img, int w, int h, float x, float y) {
+  float x0 = floorf(x), y0 = floorf(y);
+  float fx = x - x0, fy = y - y0;
+  int ix = (int)x0, iy = (int)y0;
+  float p00 = get_px1(img, w, h, ix, iy);
+  float p10 = get_px1(img, w, h, ix + 1, iy);
+  float p01 = get_px1(img, w, h, ix, iy + 1);
+  float p11 = get_px1(img, w, h, ix + 1, iy + 1);
+  float a = p00 * (1.0f - fx) + p10 * fx;
+  float b = p01 * (1.0f - fx) + p11 * fx;
+  return a * (1.0f - fy) + b * fy;
+}
 
 static void sample_bilinear3(const float* img, int w, int h, float x, float y, float out[3]) {
   float x0 = floorf(x), y0 = floorf(y);

@@ -1,31 +1,60 @@
 /*
  * FlowScale P2.1 capture probe (app_process Java tool, no game injection).
  *
- * Goal: verify that a root app_process can mirror the default display through
- * SurfaceControl/DisplayManager into an ImageReader and dump one frame as PPM.
+ * Goal: capture the current default display from a root app_process and dump
+ * frames as PPM. Android 13-17 hidden APIs churn a lot, so this probe tries
+ * several strategies in order and logs every step (each wrapped in Throwable):
  *
- * This is a research probe for Android 13-17 hidden APIs. API signatures vary
- * across ROMs; reflection is used and every step prints a clear error. It does
- * not modify system state and exits after saving the requested frame(s).
+ *   1. screenshot : android.view.SurfaceControl.screenshot(*) variants (hidden,
+ *                   signature matched dynamically by reflection) -> Bitmap -> PPM
+ *   2. screencap  : /system/bin/screencap -p tmp.png + pure-Java PNG decode -> PPM
+ *                   (works on every AOSP ROM as root; robust fallback)
+ *   3. mirror     : legacy SurfaceControl.createDisplay(name, secure) +
+ *                   Transaction.setDisplaySurface/setDisplayProjection/apply into
+ *                   an ImageReader virtual display (the "mirror" path the
+ *                   real-time pipeline wants; may be unavailable on some ROMs)
  *
- * Build with Android SDK build-tools (javac + d8):
- *   sh build_capture.sh build-arm64
+ * Display size query is also multi-strategy (no single hidden API dependency):
+ *   DisplayManagerGlobal.getDisplayInfo(id) fields -> DisplayManager public API
+ *   (system context, getDisplays/getMode/getRealSize) -> /sys fb virtual_size.
+ *
+ * Build with Android SDK build-tools 35 (javac + d8), see build_capture.sh.
  * Run on device:
- *   CLASSPATH=/data/local/tmp/cfss_capture.jar app_process /system/bin CfssCapture \
- *       --out /data/local/tmp/cfss_cap --frames 2 --wait-ms 2000
+ *   CLASSPATH=/data/adb/modules/cfss_universal/backends/qcom_npu/cfss_capture.jar \
+ *     app_process /system/bin CfssCapture --out /data/local/tmp/cfss_cap \
+ *     --frames 2 --wait-ms 2000 [--method auto|screenshot|screencap|mirror]
  */
+import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
+import android.graphics.Point;
+import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
 import android.media.Image;
 import android.media.ImageReader;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
-import android.os.Looper;
+import android.view.Display;
 import android.view.Surface;
 import android.view.SurfaceControl;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.zip.Inflater;
 
 public class CfssCapture {
     private static void log(String s) { System.err.println("[CfssCapture] " + s); }
@@ -42,111 +71,101 @@ public class CfssCapture {
         return m.invoke(obj, args);
     }
 
-    public static void main(String[] args) throws Exception {
-        String out = "/data/local/tmp/cfss_cap";
-        int frames = 1;
-        int waitMs = 2000;
-        for (int i = 0; i < args.length; i++) {
-            if (args[i].equals("--out") && i + 1 < args.length) out = args[++i];
-            else if (args[i].equals("--frames") && i + 1 < args.length) frames = Integer.parseInt(args[++i]);
-            else if (args[i].equals("--wait-ms") && i + 1 < args.length) waitMs = Integer.parseInt(args[++i]);
-        }
-        log("starting, out=" + out + " frames=" + frames);
-
-        // Prepare a background looper for ImageReader callbacks.
-        HandlerThread ht = new HandlerThread("cfss-capture");
-        ht.start();
-        Handler handler = new Handler(ht.getLooper());
-
-        // Query default display size via DisplayManagerGlobal (hidden API).
-        Class<?> dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal");
-        Object dmg = callStatic(dmgClass, "getInstance", new Class<?>[0]);
-        Object display = call(dmg, "getDisplay", new Class<?>[]{int.class}, 0);
-        int width = 720, height = 1280;
+    /* ---------------------------------------------------------- display size */
+    private static int[] displaySizeViaGlobal() {
         try {
+            Class<?> dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Object dmg = callStatic(dmgClass, "getInstance", new Class<?>[0]);
             Object info = call(dmg, "getDisplayInfo", new Class<?>[]{int.class}, 0);
-            // DisplayInfo fields are public
-            width = info.getClass().getField("logicalWidth").getInt(info);
-            height = info.getClass().getField("logicalHeight").getInt(info);
+            int w = info.getClass().getField("logicalWidth").getInt(info);
+            int h = info.getClass().getField("logicalHeight").getInt(info);
+            if (w > 0 && h > 0) return new int[]{w, h};
         } catch (Throwable t) {
-            log("displayInfo reflect failed, fallback size " + width + "x" + height + ": " + t);
+            log("DisplayManagerGlobal.getDisplayInfo failed: " + t);
         }
-        log("display size " + width + "x" + height);
-
-        // ImageReader receives frames from the mirrored display.
-        ImageReader reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2);
-        Surface readerSurface = reader.getSurface();
-
-        // Create a virtual display via SurfaceControl (hidden APIs, try multiple names).
-        SurfaceControl sc = null;
-        SurfaceControl.Transaction tx = null;
-        int displayId = -1;
-        try {
-            // Newer Android: SurfaceControl.createDisplay(name, secure) static
-            sc = (SurfaceControl) callStatic(SurfaceControl.class, "createDisplay",
-                    new Class<?>[]{String.class, boolean.class}, "cfss-capture", false);
-            log("SurfaceControl.createDisplay ok: " + sc);
-            tx = new SurfaceControl.Transaction();
-            // setDisplaySurface(SurfaceControl displayToken, Surface surface)
-            Method setDisp = SurfaceControl.Transaction.class.getMethod("setDisplaySurface", SurfaceControl.class, Surface.class);
-            setDisp.invoke(tx, sc, readerSurface);
-            // setDisplayProjection(token, rotation, layerStackRect, displayRect)
-            android.graphics.Rect src = new android.graphics.Rect(0, 0, width, height);
-            android.graphics.Rect dst = new android.graphics.Rect(0, 0, width, height);
-            Method setProj = SurfaceControl.Transaction.class.getMethod("setDisplayProjection",
-                    SurfaceControl.class, int.class, android.graphics.Rect.class, android.graphics.Rect.class);
-            setProj.invoke(tx, sc, 0, src, dst);
-            Method apply = SurfaceControl.Transaction.class.getMethod("apply");
-            apply.invoke(tx);
-            log("virtual display mirror configured");
-        } catch (Throwable t) {
-            log("SurfaceControl mirror path failed: " + t);
-            t.printStackTrace();
-        }
-
-        int saved = 0;
-        long deadline = System.currentTimeMillis() + Math.max(waitMs, 3000);
-        while (saved < frames && System.currentTimeMillis() < deadline) {
-            Image img = reader.acquireLatestImage();
-            if (img == null) { Thread.sleep(100); continue; }
-            try {
-                Image.Plane p = img.getPlanes()[0];
-                ByteBuffer buf = p.getBuffer();
-                int rowStride = p.getRowStride();
-                int pixelStride = p.getPixelStride();
-                int w = img.getWidth(), h = img.getHeight();
-                String ppm = out + (saved == 0 ? "" : "_" + saved) + ".ppm";
-                writePpm(ppm, buf, w, h, rowStride, pixelStride);
-                log("saved " + ppm + " " + w + "x" + h + " rowStride=" + rowStride + " pixelStride=" + pixelStride);
-                saved++;
-            } finally {
-                img.close();
-            }
-        }
-
-        try {
-            if (tx != null) tx.close();
-        } catch (Throwable ignored) {}
-        reader.close();
-        if (sc != null) {
-            try {
-                // destroyDisplay via reflection
-                Method destroy = SurfaceControl.class.getMethod("destroyDisplay", SurfaceControl.class);
-                destroy.invoke(null, sc);
-            } catch (Throwable t) { log("destroyDisplay failed: " + t); }
-        }
-        ht.quitSafely();
-        if (saved == 0) {
-            log("no frames captured");
-            System.exit(2);
-        }
-        log("done, saved=" + saved);
+        return null;
     }
 
-    private static void writePpm(String path, ByteBuffer buf, int w, int h, int rowStride, int pixelStride)
-            throws Exception {
+    private static Object systemContext() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object thr = callStatic(at, "currentActivityThread", new Class<?>[0]);
+            if (thr == null) thr = callStatic(at, "systemMain", new Class<?>[0]);
+            if (thr == null) return null;
+            return call(thr, "getSystemContext", new Class<?>[0]);
+        } catch (Throwable t) {
+            log("systemContext failed: " + t);
+            return null;
+        }
+    }
+
+    private static int[] displaySizeViaPublicApi() {
+        try {
+            Object ctx = systemContext();
+            if (ctx == null) return null;
+            Method gss = ctx.getClass().getMethod("getSystemService", String.class);
+            DisplayManager dm = (DisplayManager) gss.invoke(ctx, Context.DISPLAY_SERVICE);
+            if (dm == null) return null;
+            Display[] ds = dm.getDisplays();
+            if (ds == null || ds.length == 0) return null;
+            Display d = ds[0];
+            try {
+                Display.Mode m = d.getMode();
+                if (m != null && m.getPhysicalWidth() > 0) return new int[]{m.getPhysicalWidth(), m.getPhysicalHeight()};
+            } catch (Throwable t) { log("getMode failed: " + t); }
+            Point p = new Point();
+            d.getRealSize(p);
+            if (p.x > 0 && p.y > 0) return new int[]{p.x, p.y};
+        } catch (Throwable t) {
+            log("DisplayManager public API failed: " + t);
+        }
+        return null;
+    }
+
+    private static int[] displaySizeViaSysfs() {
+        try {
+            BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream("/sys/class/graphics/fb0/virtual_size")));
+            String line = r.readLine();
+            r.close();
+            if (line != null) {
+                String[] p = line.trim().split(",");
+                if (p.length == 2) {
+                    int w = Integer.parseInt(p[0].trim()), h = Integer.parseInt(p[1].trim());
+                    if (w > 0 && h > 0) return new int[]{w, h};
+                }
+            }
+        } catch (Throwable t) {
+            log("sysfs fb virtual_size failed: " + t);
+        }
+        return null;
+    }
+
+    private static int[] queryDisplaySize() {
+        int[] r = displaySizeViaGlobal();
+        if (r != null) { log("display size " + r[0] + "x" + r[1] + " (DisplayManagerGlobal)"); return r; }
+        r = displaySizeViaPublicApi();
+        if (r != null) { log("display size " + r[0] + "x" + r[1] + " (DisplayManager)"); return r; }
+        r = displaySizeViaSysfs();
+        if (r != null) { log("display size " + r[0] + "x" + r[1] + " (sysfs)"); return r; }
+        log("display size unknown");
+        return null;
+    }
+
+    /* ------------------------------------------------------- PPM output */
+    private static String ppmPath(String out, int idx) {
+        return out + (idx == 0 ? "" : "_" + idx) + ".ppm";
+    }
+
+    private static void writePpmRgb(String path, byte[] rgb, int w, int h) throws IOException {
         FileOutputStream fos = new FileOutputStream(path);
-        fos.write(("P6\n" + w + " " + h + "\n255\n").getBytes());
+        fos.write(("P6\n" + w + " " + h + "\n255\n").getBytes("US-ASCII"));
+        fos.write(rgb, 0, w * h * 3);
+        fos.close();
+    }
+
+    private static void writePpm(ByteBuffer buf, int w, int h, int rowStride, int pixelStride, String path) throws Exception {
+        FileOutputStream fos = new FileOutputStream(path);
+        fos.write(("P6\n" + w + " " + h + "\n255\n").getBytes("US-ASCII"));
         byte[] row = new byte[w * 3];
         byte[] src = new byte[rowStride];
         for (int y = 0; y < h; y++) {
@@ -155,7 +174,7 @@ public class CfssCapture {
             buf.get(src, 0, n);
             for (int x = 0; x < w; x++) {
                 int off = x * pixelStride;
-                // RGBA_8888 -> RGB
+                // RGBA_8888 -> RGB (strides are byte offsets on the underlying buffer)
                 row[x * 3] = src[off];
                 row[x * 3 + 1] = src[off + 1];
                 row[x * 3 + 2] = src[off + 2];
@@ -163,5 +182,408 @@ public class CfssCapture {
             fos.write(row);
         }
         fos.close();
+    }
+
+    private static void saveBitmapPpm(Bitmap bmp, String path) throws IOException {
+        int w = bmp.getWidth(), h = bmp.getHeight();
+        int[] px = new int[w * h];
+        bmp.getPixels(px, 0, w, 0, 0, w, h);
+        byte[] rgb = new byte[w * h * 3];
+        for (int i = 0; i < px.length; i++) {
+            int c = px[i];
+            rgb[i * 3] = (byte) ((c >> 16) & 0xff);
+            rgb[i * 3 + 1] = (byte) ((c >> 8) & 0xff);
+            rgb[i * 3 + 2] = (byte) (c & 0xff);
+        }
+        writePpmRgb(path, rgb, w, h);
+    }
+
+    /* ------------------------------------------- strategy 1: SurfaceControl.screenshot */
+    private static Object[] shotArgs(Class<?>[] pt, int w, int h) {
+        Object[] a = new Object[pt.length];
+        int ik = 0;
+        int[] iv = {w, h, 0, 0, 0, 0};
+        for (int i = 0; i < pt.length; i++) {
+            Class<?> c = pt[i];
+            if (c == Rect.class) a[i] = new Rect(0, 0, w, h);
+            else if (c == int.class) { if (ik >= iv.length) return null; a[i] = iv[ik++]; }
+            else if (c == boolean.class) a[i] = Boolean.FALSE;
+            else if (c == long.class) a[i] = 0L;
+            else return null;
+        }
+        return a;
+    }
+
+    private static Bitmap trySurfaceControlScreenshot(int w, int h) {
+        try {
+            Class<?> sc = Class.forName("android.view.SurfaceControl");
+            Method[] ms = sc.getDeclaredMethods();
+            List<Method> cands = new ArrayList<Method>();
+            for (Method m : ms) {
+                if (!m.getName().equals("screenshot")) continue;
+                if (!Bitmap.class.isAssignableFrom(m.getReturnType())) continue;
+                cands.add(m);
+            }
+            Collections.sort(cands, new Comparator<Method>() {
+                public int compare(Method a, Method b) { return a.getParameterTypes().length - b.getParameterTypes().length; }
+            });
+            log("SurfaceControl.screenshot candidates: " + cands.size());
+            for (Method m : cands) {
+                try {
+                    m.setAccessible(true);
+                    Object[] args = shotArgs(m.getParameterTypes(), w, h);
+                    if (args == null) { log("  skip " + m); continue; }
+                    Object r = m.invoke(null, args);
+                    if (r instanceof Bitmap) {
+                        log("  ok via " + m);
+                        return (Bitmap) r;
+                    }
+                    log("  " + m + " -> " + (r == null ? "null" : r.getClass().getName()));
+                } catch (Throwable t) {
+                    log("  " + m + " failed: " + t);
+                }
+            }
+        } catch (Throwable t) {
+            log("SurfaceControl.screenshot path failed: " + t);
+        }
+        return null;
+    }
+
+    private static int captureViaSurfaceScreenshot(String out, int frames, int w, int h) {
+        int saved = 0;
+        for (int i = 0; i < frames; i++) {
+            Bitmap b = trySurfaceControlScreenshot(w, h);
+            if (b == null) break;
+            try {
+                String p = ppmPath(out, saved);
+                saveBitmapPpm(b, p);
+                log("saved " + p + " " + b.getWidth() + "x" + b.getHeight() + " (SurfaceControl.screenshot)");
+                saved++;
+            } catch (Throwable t) {
+                log("save bitmap failed: " + t);
+                break;
+            } finally {
+                b.recycle();
+            }
+            if (i + 1 < frames) { try { Thread.sleep(120); } catch (InterruptedException ignored) {} }
+        }
+        return saved;
+    }
+
+    /* ------------------------- strategy 1b: android.window.ScreenCapture.captureDisplay */
+    /* Android 14+ moved the canonical screenshot path to
+     *   ScreenCapture.captureDisplay(DisplayCaptureArgs) -> ScreenshotHardwareBuffer.asBitmap()
+     * with DisplayCaptureArgs.Builder(IBinder displayToken); token from
+     * SurfaceControl.getInternalDisplayToken().  All reflective / best effort. */
+    private static Bitmap tryScreenCaptureDisplay(int w, int h) {
+        try {
+            Class<?> sc = Class.forName("android.view.SurfaceControl");
+            Object token = null;
+            String[] tokNames = {"getInternalDisplayToken", "getDisplayToken", "getDefaultDisplayToken"};
+            for (String tn : tokNames) {
+                try {
+                    token = callStatic(sc, tn, new Class<?>[0]);
+                    if (token != null) { log("ScreenCapture: display token via " + tn); break; }
+                } catch (Throwable t) { /* try next */ }
+            }
+            if (token == null) { log("ScreenCapture: no display token"); return null; }
+            Class<?> ibinder = Class.forName("android.os.IBinder");
+            Class<?> builder = Class.forName("android.window.ScreenCapture$DisplayCaptureArgs$Builder");
+            Constructor<?> ctor = builder.getDeclaredConstructor(ibinder);
+            ctor.setAccessible(true);
+            Object b = ctor.newInstance(token);
+            try {
+                Method setSize = builder.getDeclaredMethod("setSize", int.class, int.class);
+                setSize.setAccessible(true);
+                setSize.invoke(b, w, h);
+            } catch (Throwable t) { log("ScreenCapture: setSize skip (" + t + ")"); }
+            Method build = builder.getDeclaredMethod("build");
+            build.setAccessible(true);
+            Object argsObj = build.invoke(b);
+            Class<?> argsCls = Class.forName("android.window.ScreenCapture$DisplayCaptureArgs");
+            Class<?> scc = Class.forName("android.window.ScreenCapture");
+            Method cap = scc.getDeclaredMethod("captureDisplay", argsCls);
+            cap.setAccessible(true);
+            Object buf = cap.invoke(null, argsObj);
+            if (buf == null) { log("ScreenCapture.captureDisplay returned null"); return null; }
+            Method asBitmap = buf.getClass().getMethod("asBitmap");
+            asBitmap.setAccessible(true);
+            Object bmp = asBitmap.invoke(buf);
+            if (bmp instanceof Bitmap) { log("ScreenCapture.captureDisplay ok"); return (Bitmap) bmp; }
+        } catch (Throwable t) {
+            log("ScreenCapture path failed: " + t);
+        }
+        return null;
+    }
+
+    private static int captureViaScreenCapture(String out, int frames, int w, int h) {
+        int saved = 0;
+        for (int i = 0; i < frames; i++) {
+            Bitmap b = tryScreenCaptureDisplay(w, h);
+            if (b == null) break;
+            try {
+                String p = ppmPath(out, saved);
+                saveBitmapPpm(b, p);
+                log("saved " + p + " " + b.getWidth() + "x" + b.getHeight() + " (ScreenCapture.captureDisplay)");
+                saved++;
+            } catch (Throwable t) {
+                log("save bitmap failed: " + t);
+                break;
+            } finally {
+                b.recycle();
+            }
+            if (i + 1 < frames) { try { Thread.sleep(120); } catch (InterruptedException ignored) {} }
+        }
+        return saved;
+    }
+
+    /* ------------------------------------------- strategy 2: screencap + PNG decode */
+    private static int be32(byte[] d, int o) {
+        return ((d[o] & 255) << 24) | ((d[o + 1] & 255) << 16) | ((d[o + 2] & 255) << 8) | (d[o + 3] & 255);
+    }
+
+    private static int paeth(int a, int b, int c) {
+        int p = a + b - c;
+        int pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+        if (pa <= pb && pa <= pc) return a;
+        if (pb <= pc) return b;
+        return c;
+    }
+
+    /* decode 8-bit non-interlaced RGB/RGBA/gray PNG into packed RGB; returns {w,h} in dims */
+    private static byte[] decodePng(byte[] d, int[] dims) throws Exception {
+        if (d.length < 33 || (d[0] & 255) != 0x89 || d[1] != 0x50 || d[2] != 0x4e || d[3] != 0x47) throw new IOException("not a PNG");
+        int p = 8, w = 0, h = 0, bitDepth = 0, colorType = 0, interlace = 0;
+        ByteArrayOutputStream idat = new ByteArrayOutputStream();
+        while (p + 8 <= d.length) {
+            int len = be32(d, p);
+            String type = "" + (char) (d[p + 4] & 255) + (char) (d[p + 5] & 255) + (char) (d[p + 6] & 255) + (char) (d[p + 7] & 255);
+            int ds = p + 8;
+            if (ds + len + 4 > d.length) break;
+            if (type.equals("IHDR")) {
+                w = be32(d, ds); h = be32(d, ds + 4);
+                bitDepth = d[ds + 8] & 255; colorType = d[ds + 9] & 255; interlace = d[ds + 12] & 255;
+            } else if (type.equals("IDAT")) {
+                idat.write(d, ds, len);
+            } else if (type.equals("IEND")) {
+                break;
+            }
+            p = ds + len + 4;
+        }
+        if (bitDepth != 8 || interlace != 0) throw new IOException("unsupported PNG bitDepth=" + bitDepth + " interlace=" + interlace);
+        int ch;
+        if (colorType == 2) ch = 3;
+        else if (colorType == 6) ch = 4;
+        else if (colorType == 0) ch = 1;
+        else if (colorType == 4) ch = 2;
+        else throw new IOException("unsupported PNG colorType=" + colorType);
+
+        int stride = w * ch;
+        byte[] raw = new byte[(stride + 1) * h];
+        Inflater inf = new Inflater();
+        inf.setInput(idat.toByteArray());
+        int off = 0;
+        while (off < raw.length) {
+            int n = inf.inflate(raw, off, raw.length - off);
+            if (n == 0) {
+                if (inf.finished() || inf.needsInput()) break;
+            }
+            off += n;
+        }
+        inf.end();
+        if (off < raw.length) throw new IOException("inflate short " + off + "/" + raw.length);
+
+        byte[] prev = new byte[stride], cur = new byte[stride];
+        byte[] rgb = new byte[w * h * 3];
+        for (int y = 0; y < h; y++) {
+            int base = y * (stride + 1);
+            int f = raw[base] & 255;
+            base++;
+            for (int i = 0; i < stride; i++) {
+                int x = raw[base + i] & 255;
+                int a = (i >= ch) ? (cur[i - ch] & 255) : 0;
+                int b = prev[i] & 255;
+                int c = (i >= ch) ? (prev[i - ch] & 255) : 0;
+                int v;
+                switch (f) {
+                    case 0: v = x; break;
+                    case 1: v = x + a; break;
+                    case 2: v = x + b; break;
+                    case 3: v = x + ((a + b) >> 1); break;
+                    case 4: v = x + paeth(a, b, c); break;
+                    default: throw new IOException("bad PNG filter " + f);
+                }
+                cur[i] = (byte) v;
+            }
+            int ro = y * w * 3;
+            for (int x = 0; x < w; x++) {
+                if (ch >= 3) {
+                    rgb[ro + x * 3] = cur[x * ch];
+                    rgb[ro + x * 3 + 1] = cur[x * ch + 1];
+                    rgb[ro + x * 3 + 2] = cur[x * ch + 2];
+                } else {
+                    byte g = cur[x * ch];
+                    rgb[ro + x * 3] = g; rgb[ro + x * 3 + 1] = g; rgb[ro + x * 3 + 2] = g;
+                }
+            }
+            byte[] t = prev; prev = cur; cur = t;
+        }
+        dims[0] = w; dims[1] = h;
+        return rgb;
+    }
+
+    private static byte[] readAll(String path) throws IOException {
+        File f = new File(path);
+        byte[] buf = new byte[(int) f.length()];
+        FileInputStream in = new FileInputStream(f);
+        int off = 0;
+        while (off < buf.length) {
+            int n = in.read(buf, off, buf.length - off);
+            if (n < 0) break;
+            off += n;
+        }
+        in.close();
+        return buf;
+    }
+
+    private static int captureViaScreencap(String out, int frames) {
+        int saved = 0;
+        for (int i = 0; i < frames; i++) {
+            String png = "/data/local/tmp/.cfss_cap_tmp_" + i + ".png";
+            try {
+                new File(png).delete();
+                Process pr = Runtime.getRuntime().exec(new String[]{"/system/bin/screencap", "-p", png});
+                BufferedReader er = new BufferedReader(new InputStreamReader(pr.getErrorStream()));
+                StringBuilder eb = new StringBuilder();
+                String ln;
+                while ((ln = er.readLine()) != null) eb.append(ln).append(' ');
+                er.close();
+                int rc = pr.waitFor();
+                File pf = new File(png);
+                if (rc != 0 || !pf.exists() || pf.length() == 0) {
+                    log("screencap failed rc=" + rc + " " + eb);
+                    break;
+                }
+                int[] dims = new int[2];
+                byte[] rgb = decodePng(readAll(png), dims);
+                String p = ppmPath(out, saved);
+                writePpmRgb(p, rgb, dims[0], dims[1]);
+                log("saved " + p + " " + dims[0] + "x" + dims[1] + " (screencap)");
+                saved++;
+                pf.delete();
+            } catch (Throwable t) {
+                log("screencap path failed: " + t);
+                break;
+            }
+            if (i + 1 < frames) { try { Thread.sleep(120); } catch (InterruptedException ignored) {} }
+        }
+        return saved;
+    }
+
+    /* ------------------------------------------- strategy 3: legacy mirror virtual display */
+    private static int captureViaMirror(String out, int frames, int waitMs, int width, int height) {
+        ImageReader reader = null;
+        SurfaceControl sc = null;
+        SurfaceControl.Transaction tx = null;
+        HandlerThread ht = null;
+        int saved = 0;
+        try {
+            ht = new HandlerThread("cfss-capture");
+            ht.start();
+            Handler handler = new Handler(ht.getLooper());
+            if (handler == null) log("handler null");
+            reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2);
+            Surface readerSurface = reader.getSurface();
+
+            sc = (SurfaceControl) callStatic(SurfaceControl.class, "createDisplay",
+                    new Class<?>[]{String.class, boolean.class}, "cfss-capture", false);
+            log("SurfaceControl.createDisplay ok: " + sc);
+            tx = new SurfaceControl.Transaction();
+            Method setDisp = SurfaceControl.Transaction.class.getMethod("setDisplaySurface", SurfaceControl.class, Surface.class);
+            setDisp.invoke(tx, sc, readerSurface);
+            Rect src = new Rect(0, 0, width, height);
+            Rect dst = new Rect(0, 0, width, height);
+            Method setProj = SurfaceControl.Transaction.class.getMethod("setDisplayProjection",
+                    SurfaceControl.class, int.class, Rect.class, Rect.class);
+            setProj.invoke(tx, sc, 0, src, dst);
+            Method apply = SurfaceControl.Transaction.class.getMethod("apply");
+            apply.invoke(tx);
+            log("virtual display mirror configured");
+
+            long deadline = System.currentTimeMillis() + Math.max(waitMs, 3000);
+            while (saved < frames && System.currentTimeMillis() < deadline) {
+                Image img = reader.acquireLatestImage();
+                if (img == null) { Thread.sleep(100); continue; }
+                try {
+                    Image.Plane p = img.getPlanes()[0];
+                    ByteBuffer buf = p.getBuffer();
+                    int rowStride = p.getRowStride();
+                    int pixelStride = p.getPixelStride();
+                    int w = img.getWidth(), h = img.getHeight();
+                    String ppm = ppmPath(out, saved);
+                    writePpm(buf, w, h, rowStride, pixelStride, ppm);
+                    log("saved " + ppm + " " + w + "x" + h + " rowStride=" + rowStride + " pixelStride=" + pixelStride);
+                    saved++;
+                } finally {
+                    img.close();
+                }
+            }
+        } catch (Throwable t) {
+            log("mirror path failed: " + t);
+        } finally {
+            try { if (tx != null) tx.close(); } catch (Throwable ignored) {}
+            try { if (reader != null) reader.close(); } catch (Throwable ignored) {}
+            if (sc != null) {
+                try {
+                    Method destroy = SurfaceControl.class.getMethod("destroyDisplay", SurfaceControl.class);
+                    destroy.invoke(null, sc);
+                } catch (Throwable t) { log("destroyDisplay failed: " + t); }
+            }
+            if (ht != null) ht.quitSafely();
+        }
+        return saved;
+    }
+
+    public static void main(String[] args) throws Exception {
+        String out = "/data/local/tmp/cfss_cap";
+        int frames = 1;
+        int waitMs = 2000;
+        String method = "auto";
+        for (int i = 0; i < args.length; i++) {
+            if (args[i].equals("--out") && i + 1 < args.length) out = args[++i];
+            else if (args[i].equals("--frames") && i + 1 < args.length) frames = Integer.parseInt(args[++i]);
+            else if (args[i].equals("--wait-ms") && i + 1 < args.length) waitMs = Integer.parseInt(args[++i]);
+            else if (args[i].equals("--method") && i + 1 < args.length) method = args[++i];
+        }
+        log("starting, out=" + out + " frames=" + frames + " method=" + method
+                + " sdk=" + Build.VERSION.SDK_INT + " release=" + Build.VERSION.RELEASE);
+
+        int[] sz = queryDisplaySize();
+        int w = (sz != null) ? sz[0] : 720;
+        int h = (sz != null) ? sz[1] : 1280;
+
+        int saved = 0;
+        if (method.equals("auto") || method.equals("screenshot")) {
+            saved = captureViaSurfaceScreenshot(out, frames, w, h);
+            if (saved == 0) log("screenshot strategy yielded nothing");
+        }
+        if (saved == 0 && (method.equals("auto") || method.equals("screencapture"))) {
+            saved = captureViaScreenCapture(out, frames, w, h);
+            if (saved == 0) log("screencapture strategy yielded nothing");
+        }
+        if (saved == 0 && (method.equals("auto") || method.equals("screencap"))) {
+            saved = captureViaScreencap(out, frames);
+            if (saved == 0) log("screencap strategy yielded nothing");
+        }
+        if (saved == 0 && (method.equals("auto") || method.equals("mirror"))) {
+            saved = captureViaMirror(out, frames, waitMs, w, h);
+            if (saved == 0) log("mirror strategy yielded nothing");
+        }
+
+        if (saved == 0) {
+            log("no frames captured");
+            System.exit(2);
+        }
+        log("done, saved=" + saved);
     }
 }

@@ -267,3 +267,43 @@ ANDROID_SDK_ROOT=/path/android-sdk BUILD_TOOLS=$ANDROID_SDK_ROOT/build-tools/35.
   ANDROID_JAR=$ANDROID_SDK_ROOT/platforms/android-35/android.jar \
   sh build/capture/build_capture.sh build-arm64   # cfss_capture.jar
 ```
+
+---
+
+## 第三轮修复（v0.0.6，按设备实测反馈）
+
+### A. `cfss_offline` 多帧模式 SIGSEGV（帧 1 起 `SEGV_ACCERR`）
+
+根因：`warp_history_hr()` 对**单通道方差图** `var_prev` 走 `ch==1` 分支时调用了 3 通道版 `sample_bilinear()`，后者用 `get_px()` 按 `((y*w+x)*3 + c)` 索引，对 1 通道数组越界读近 3 倍。
+修复：新增 `get_px1()/sample_bilinear1()`（按 `y*w+x` 索引、边界 clamp），`ch==1` 分支改用它；3 通道路径不变。
+验证：宿主机用 `-fsanitize=address` 重编后跑 `--frames`（3 帧 + `--ref`）与 `--dir`（5 帧，含静止序列）均无越界/泄漏报告（`ASAN_OPTIONS=detect_leaks=0`），输出 `*_sr_frameN.ppm` / `*_tsr_frameN.ppm` 与 summary 正常。
+
+验收（设备）：
+
+```sh
+B=/data/adb/modules/cfss_universal/backends/qcom_npu
+$B/cfss_offline --ipc <sock> --frames /data/local/tmp/f0.raw,/data/local/tmp/f1.raw --out /data/local/tmp/tsr/t2
+$B/cfss_offline --ipc <sock> --dir /data/local/tmp/frames --out /data/local/tmp/tsr/t5
+ls -l /data/local/tmp/tsr/    # *_sr_frame0..N.ppm + *_tsr_frame0..N.ppm
+```
+
+### B. `cfss_capture.jar` 在 Android 17 上抛 `NoSuchMethodException`（`DisplayManagerGlobal.getDisplay [int]`）
+
+新版不再依赖任何单一的 hidden API，全部 try/catch 并逐条打日志：
+
+- **显示尺寸**（三路回退）：`DisplayManagerGlobal.getDisplayInfo(int)` 的 `logicalWidth/logicalHeight` → `DisplayManager` 公开 API（system context → `getDisplays()` → `getMode()` / `getRealSize()`）→ `/sys/class/graphics/fb0/virtual_size` → 都失败用 720×1280。
+- **采集策略链**（`--method auto` 默认，前一个没拿到帧才试下一个）：
+  1. `screenshot`：`SurfaceControl` 里所有返回 `Bitmap` 的 `screenshot(...)` 重载，按参数表自动填 `(Rect, W, H, 0, 0, …, false)`（按参数个数升序尝试）
+  2. `screencapture`：`android.window.ScreenCapture.captureDisplay(DisplayCaptureArgs)`（Android 14+ 新路径；display token 依次试 `getInternalDisplayToken / getDisplayToken / getDefaultDisplayToken`）→ `ScreenshotHardwareBuffer.asBitmap()`
+  3. `screencap`：`/system/bin/screencap -p /data/local/tmp/.cfss_cap_tmp_N.png` + 纯 Java PNG 解码（8-bit，RGB/RGBA/灰度，filter 0–4，非隔行）→ PPM（已用 Pillow 生成的 RGB/RGBA PNG 单测解码结果逐字节一致）
+  4. `mirror`：原 `SurfaceControl.createDisplay(name, secure)` + `Transaction.setDisplaySurface/setDisplayProjection/apply` → `ImageReader` 虚拟屏镜像路径（保留，可用 `--method mirror` 单独测）
+
+```sh
+CLASSPATH=$B/cfss_capture.jar app_process /system/bin CfssCapture --out /data/local/tmp/cfss_cap --frames 2 --wait-ms 2000
+# 或指定单一路径排查：--method screenshot | screencapture | screencap | mirror
+# 日志形如：[CfssCapture] display size 1080x2400 (DisplayManager)
+#            [CfssCapture] saved /data/local/tmp/cfss_cap.ppm 1080x2400 (screencap)
+#            [CfssCapture] done, saved=2
+```
+
+注意：`screencap` 兜底走 `Runtime.exec("/system/bin/screencap")`，需要 root app_process（设备上已验证可用；普通 uid 会被 SELinux 拒绝，此时只能靠前两条路径）。
