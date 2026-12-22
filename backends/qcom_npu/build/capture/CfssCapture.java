@@ -22,7 +22,9 @@
  * Run on device:
  *   CLASSPATH=/data/adb/modules/cfss_universal/backends/qcom_npu/cfss_capture.jar \
  *     app_process /system/bin CfssCapture --out /data/local/tmp/cfss_cap \
- *     --frames 2 --wait-ms 2000 [--method auto|screenshot|screencap|mirror]
+ *     --frames 2 --wait-ms 2000 [--method auto|screenshot|screencap|mirror] [--debug]
+ *   --debug prints every reflection attempt (method table, token lookups, cause
+ *   chains), which is how the A17 "0 candidates / no token" cases get diagnosed.
  */
 import android.content.Context;
 import android.graphics.Bitmap;
@@ -57,7 +59,24 @@ import java.util.List;
 import java.util.zip.Inflater;
 
 public class CfssCapture {
+    private static boolean DEBUG = false;
+
     private static void log(String s) { System.err.println("[CfssCapture] " + s); }
+
+    /** debug-only logging: --debug turns on the full reflection diagnostics */
+    private static void dbg(String s) { if (DEBUG) System.err.println("[CfssCapture:dbg] " + s); }
+
+    /** log an exception with its cause chain (reflection wraps the real reason) */
+    private static String chain(Throwable t) {
+        StringBuilder sb = new StringBuilder();
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            if (sb.length() > 0) sb.append(" <- ");
+            sb.append(c.getClass().getName());
+            if (c.getMessage() != null) sb.append(": ").append(c.getMessage());
+            if (c.getCause() == c) break;
+        }
+        return sb.toString();
+    }
 
     private static Object callStatic(Class<?> c, String name, Class<?>[] types, Object... args) throws Exception {
         Method m = c.getDeclaredMethod(name, types);
@@ -218,8 +237,12 @@ public class CfssCapture {
         try {
             Class<?> sc = Class.forName("android.view.SurfaceControl");
             Method[] ms = sc.getDeclaredMethods();
+            dbg("SurfaceControl loaded, " + ms.length + " declared methods");
             List<Method> cands = new ArrayList<Method>();
             for (Method m : ms) {
+                if (DEBUG && m.getName().toLowerCase().contains("screenshot"))
+                    dbg("  candidate? " + m.getReturnType().getSimpleName() + " " + m.getName()
+                            + java.util.Arrays.toString(m.getParameterTypes()));
                 if (!m.getName().equals("screenshot")) continue;
                 if (!Bitmap.class.isAssignableFrom(m.getReturnType())) continue;
                 cands.add(m);
@@ -240,11 +263,18 @@ public class CfssCapture {
                     }
                     log("  " + m + " -> " + (r == null ? "null" : r.getClass().getName()));
                 } catch (Throwable t) {
-                    log("  " + m + " failed: " + t);
+                    log("  " + m + " failed: " + chain(t));
                 }
             }
+            if (cands.isEmpty()) {
+                /* A17 keeps the class but the hidden methods disappear from plain
+                 * reflection once SurfaceControl.<clinit> is refused: say so loudly,
+                 * that is the difference between "no candidates" and "class broken". */
+                log("SurfaceControl.screenshot: 0 candidates (methods=" + ms.length
+                        + ", class=" + sc.getName() + ")");
+            }
         } catch (Throwable t) {
-            log("SurfaceControl.screenshot path failed: " + t);
+            log("SurfaceControl.screenshot path failed: " + chain(t));
         }
         return null;
     }
@@ -279,14 +309,45 @@ public class CfssCapture {
         try {
             Class<?> sc = Class.forName("android.view.SurfaceControl");
             Object token = null;
-            String[] tokNames = {"getInternalDisplayToken", "getDisplayToken", "getDefaultDisplayToken"};
+            String[] tokNames = {"getInternalDisplayToken", "getDisplayToken", "getDefaultDisplayToken",
+                    "getPhysicalDisplayToken", "getDisplayTokenByName", "getDefaultDisplayTokenInternal"};
+            Class<?> ib = null;
+            try { ib = Class.forName("android.os.IBinder"); } catch (Throwable ignored) {}
             for (String tn : tokNames) {
-                try {
-                    token = callStatic(sc, tn, new Class<?>[0]);
-                    if (token != null) { log("ScreenCapture: display token via " + tn); break; }
-                } catch (Throwable t) { /* try next */ }
+                for (Class<?>[] sig : new Class<?>[][]{{}, {int.class}}) {
+                    if (sig.length == 1 && !tn.toLowerCase().contains("displaytoken")) continue;
+                    try {
+                        Object r = (sig.length == 0)
+                                ? callStatic(sc, tn, new Class<?>[0])
+                                : callStatic(sc, tn, sig, Integer.valueOf(0));
+                        if (r != null) { log("ScreenCapture: display token via " + tn + "/" + sig.length); token = r; break; }
+                    } catch (Throwable t) {
+                        dbg("ScreenCapture token " + tn + "/" + sig.length + ": " + chain(t));
+                    }
+                }
+                if (token != null) break;
             }
-            if (token == null) { log("ScreenCapture: no display token"); return null; }
+            /* A17 renames these: DisplayControl.getDisplayToken(int) / by name */
+            if (token == null && ib != null) {
+                try {
+                    Class<?> dc = Class.forName("android.hardware.display.DisplayControl");
+                    Method m = dc.getDeclaredMethod("getDisplayToken", int.class);
+                    m.setAccessible(true);
+                    token = m.invoke(null, Integer.valueOf(0));
+                    if (token != null) log("ScreenCapture: display token via DisplayControl.getDisplayToken(0)");
+                } catch (Throwable t) { dbg("DisplayControl.getDisplayToken: " + chain(t)); }
+            }
+            if (token == null && ib != null) {
+                for (String nm : new String[]{"Internal", "local:0", "0"}) {
+                    try {
+                        Method m = sc.getDeclaredMethod("getDisplayTokenByName", String.class);
+                        m.setAccessible(true);
+                        token = m.invoke(null, nm);
+                        if (token != null) { log("ScreenCapture: display token via getDisplayTokenByName(" + nm + ")"); break; }
+                    } catch (Throwable t) { dbg("getDisplayTokenByName(" + nm + "): " + chain(t)); }
+                }
+            }
+            if (token == null) { log("ScreenCapture: no display token (all lookups failed)"); return null; }
             Class<?> ibinder = Class.forName("android.os.IBinder");
             Class<?> builder = Class.forName("android.window.ScreenCapture$DisplayCaptureArgs$Builder");
             Constructor<?> ctor = builder.getDeclaredConstructor(ibinder);
@@ -311,7 +372,7 @@ public class CfssCapture {
             Object bmp = asBitmap.invoke(buf);
             if (bmp instanceof Bitmap) { log("ScreenCapture.captureDisplay ok"); return (Bitmap) bmp; }
         } catch (Throwable t) {
-            log("ScreenCapture path failed: " + t);
+            log("ScreenCapture path failed: " + chain(t));
         }
         return null;
     }
@@ -554,8 +615,9 @@ public class CfssCapture {
             else if (args[i].equals("--frames") && i + 1 < args.length) frames = Integer.parseInt(args[++i]);
             else if (args[i].equals("--wait-ms") && i + 1 < args.length) waitMs = Integer.parseInt(args[++i]);
             else if (args[i].equals("--method") && i + 1 < args.length) method = args[++i];
+            else if (args[i].equals("--debug")) DEBUG = true;
         }
-        log("starting, out=" + out + " frames=" + frames + " method=" + method
+        log("starting, out=" + out + " frames=" + frames + " method=" + method + " debug=" + DEBUG
                 + " sdk=" + Build.VERSION.SDK_INT + " release=" + Build.VERSION.RELEASE);
 
         int[] sz = queryDisplaySize();

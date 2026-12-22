@@ -54,6 +54,87 @@ static double now_ms(void) {
 
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
+/* experiments have shown the two things that silently break GPU/CPU agreement:
+ *   (a) framebuffer row order (glReadPixels starts at the BOTTOM row),
+ *   (b) the scale used to map low-res flow units onto output pixels.
+ * Both are handled explicitly: the row order is measured at startup with a
+ * self-calibrating probe (see probe_orientation) and the flow scale is printed. */
+static int g_flip_rows = 0;   /* 1 = glReadPixels rows come out bottom-up */
+static int g_debug = 0;
+
+#define DBG(...) do { if (g_debug) { fprintf(stderr, "[gpu:dbg] " __VA_ARGS__); fputc('\n', stderr); } } while (0)
+
+/* --- CPU row order normalisation (top-down image convention) --- */
+static void flip_rows_rgba(float* px, int w, int h) {
+  for (int y = 0; y < h / 2; y++) {
+    float* a = px + (size_t)y * w * 4u;
+    float* b = px + (size_t)(h - 1 - y) * w * 4u;
+    for (int i = 0; i < w * 4; i++) { float t = a[i]; a[i] = b[i]; b[i] = t; }
+  }
+}
+
+/* --- CPU oracle: an exact float64 emulation of the warp_blend.frag math -----
+ * Used for (a) --cpu-ref self comparison and (b) the --selftest expectations.
+ * Sampling mirrors GL: normalized uv, CLAMP_TO_EDGE, texel centres at (i+0.5)/N. */
+static float sample_tex(const float* img, int ch, int w, int h, float u, float v, int c) {
+  float px = u * (float)w - 0.5f;
+  float py = v * (float)h - 0.5f;
+  int x0 = (int)floorf(px), y0 = (int)floorf(py);
+  float fx = px - (float)x0, fy = py - (float)y0;
+  int x1 = x0 + 1, y1 = y0 + 1;
+  if (x0 < 0) x0 = 0;
+  if (x0 > w - 1) x0 = w - 1;
+  if (x1 < 0) x1 = 0;
+  if (x1 > w - 1) x1 = w - 1;
+  if (y0 < 0) y0 = 0;
+  if (y0 > h - 1) y0 = h - 1;
+  if (y1 < 0) y1 = 0;
+  if (y1 > h - 1) y1 = h - 1;
+  float p00 = img[((size_t)y0 * w + x0) * ch + c];
+  float p10 = img[((size_t)y0 * w + x1) * ch + c];
+  float p01 = img[((size_t)y1 * w + x0) * ch + c];
+  float p11 = img[((size_t)y1 * w + x1) * ch + c];
+  float a = p00 * (1.0f - fx) + p10 * fx;
+  float b = p01 * (1.0f - fx) + p11 * fx;
+  return a * (1.0f - fy) + b * fy;
+}
+
+/* out: W*H*3 top-down RGB */
+static void cpu_mid_ref(const float* prev, const float* next, int in_ch, int W, int H,
+                        const float* flow, int FW, int FH, float max_flow, float blend,
+                        float* out) {
+  float sx = (float)W / (float)FW, sy = (float)H / (float)FH;
+  for (int y = 0; y < H; y++) {
+    float v = ((float)y + 0.5f) / (float)H;
+    for (int x = 0; x < W; x++) {
+      float u = ((float)x + 0.5f) / (float)W;
+      float fx = sample_tex(flow, 2, FW, FH, u, v, 0) * sx;
+      float fy = sample_tex(flow, 2, FW, FH, u, v, 1) * sy;
+      float len = sqrtf(fx * fx + fy * fy);
+      if (len > max_flow) { float k = max_flow / (len > 1e-6f ? len : 1e-6f); fx *= k; fy *= k; }
+      float ox = 0.5f * fx / (float)W, oy = 0.5f * fy / (float)H;
+      for (int c = 0; c < 3; c++) {
+        float a = sample_tex(prev, in_ch, W, H, u + ox, v + oy, c);
+        float b = sample_tex(next, in_ch, W, H, u - ox, v - oy, c);
+        out[((size_t)y * W + x) * 3 + c] = a * blend + b * (1.0f - blend);
+      }
+    }
+  }
+}
+
+static double psnr_vs(const float* a, const float* b, size_t n) {
+  double se = 0.0, mx = 0.0, sm = 0.0;
+  for (size_t i = 0; i < n; i++) {
+    double d = (double)clampf(a[i], 0.0f, 1.0f) - (double)clampf(b[i], 0.0f, 1.0f);
+    se += d * d; sm += fabs(d);
+    if (fabs(d) > mx) mx = fabs(d);
+  }
+  double mse = se / (double)n;
+  double p = mse < 1e-12 ? 99.0 : -10.0 * log10(mse);
+  printf("compare: psnr=%.2f dB  max_abs_diff=%.6f  mean_abs_diff=%.7f  (n=%zu)\n", p, mx, sm / (double)n, n);
+  return p;
+}
+
 /* ---------------------------------------------------------------- io ---- */
 static int read_floats(const char* path, float* buf, size_t n) {
   FILE* f = fopen(path, "rb");
@@ -392,92 +473,336 @@ static int parse_hud_inline(char* s, float (*rects)[4], int* n, int max, int W, 
 
 /* ------------------------------------------------------------- main ----- */
 typedef struct {
-  const char *prev, *next, *flow, *out, *raw_out, *compare, *hud_json, *hud_inline, *sr_out, *sr_raw, *shader_dir;
+  const char *prev, *next, *flow, *out, *raw_out, *compare, *cpu_ref_out;
+  const char *hud_json, *hud_inline, *sr_out, *sr_raw, *shader_dir;
   int W, H, FW, FH, in_ch;
+  int selftest, cpu_only, cpu_ref, flip_mode;   /* flip_mode: -1 auto, 0 off, 1 on */
   float max_flow, blend, sharp, ring_lo, ring_hi;
 } opts_t;
 
 static void usage(void) {
   fprintf(stderr,
           "usage: cfss_gpu --prev p.raw --next n.raw --flow f.raw --out gpu_mid.ppm [options]\n"
-          "  --w 256 --h 256 --flow-w 256 --flow-h 128 --in-ch 3\n"
-          "  --max-flow 64 --blend 0.5\n"
-          "  --raw-out gpu_mid.raw     float32 RGB output (for numeric compare)\n"
-          "  --compare cpu_mid.raw     PSNR / max|diff| vs cfss_offline *.mid.raw\n"
-          "  --hud-masks hud_masks.json | --hud \"x0,y0,x1,y1;...\"\n"
-          "  --sr-out gpu_sr.ppm [--sr-raw gpu_sr.raw] [--sharp 0.35 --ring-lo 1.35 --ring-hi 2.35]\n"
-          "  --shaders <dir>           load *.frag from disk instead of embedded copies\n");
+          "\n"
+          "Conventions (identical to cfss_offline):\n"
+          "  * raw inputs are float32; row 0 of the file is the TOP image row\n"
+          "  * --prev/--next are the LOW-RES pair that belongs to the flow grid, i.e. the\n"
+          "    256x128x3 slices of cfss_offline's *.flow_in.raw; a 256x256x3 full-res pair\n"
+          "    is also accepted. The size is auto-detected from the file size (--w/--h force it).\n"
+          "  * flow is 128x256x2 in LOW-RES pixels and is scaled by (W/FW, H/FH) to output\n"
+          "    pixels, exactly like the CPU reference.\n"
+          "  * the framebuffer row order is measured at startup and corrected, so the output\n"
+          "    files are always top-down. Override with --flip-rows / --no-flip-rows.\n"
+          "\n"
+          "options:\n"
+          "  --w W --h H              frame size (default: auto from file size)\n"
+          "  --flow-w FW --flow-h FH  flow grid size (default 256 128)\n"
+          "  --in-ch 3|4              input channel count (default 3)\n"
+          "  --max-flow 64            flow clamp in output pixels\n"
+          "  --blend 0.5              weight of the warped PREVIOUS frame\n"
+          "  --out gpu_mid.ppm        RGB output (top-down)\n"
+          "  --raw-out gpu_mid.raw    float32 RGB output (top-down, for numeric compare)\n"
+          "  --compare ref.raw        PSNR against an external reference OF THE SAME SIZE\n"
+          "  --cpu-ref                compute a CPU oracle at the same size, print PSNR\n"
+          "                           (self consistency; expect >= 45 dB for 16F)\n"
+          "  --cpu-ref-out f.raw      dump the CPU oracle result (float32 RGB, top-down)\n"
+          "  --cpu-only               skip EGL entirely, oracle only (runs on any host)\n"
+          "  --selftest              run the built-in checks (row order, constant blend, oracle)\n"
+          "  --hud-masks hud_masks.json | --hud \"x0,y0,x1,y1;...\"   (normalised 0..1)\n"
+          "  --sr-out gpu_sr.ppm [--sr-raw gpu_sr.raw] [--sharp .35 --ring-lo 1.35 --ring-hi 2.35]\n"
+          "  --shaders <dir>          load *.frag from disk instead of the embedded copies\n"
+          "  --debug                  verbose GL/uniform logging\n"
+          "\n"
+          "device example (inputs from cfss_offline --synth --out /data/local/tmp/o):\n"
+          "  dd if=o.flow_in.raw  of=low_prev.raw bs=393216 count=1\n"
+          "  dd if=o.flow_in.raw  of=low_next.raw bs=393216 skip=1 count=1\n"
+          "  cfss_gpu --prev low_prev.raw --next low_next.raw --flow o.flow_out.raw \\\n"
+          "           --out gpu_mid.ppm --raw-out gpu_mid.raw --cpu-ref\n");
 }
 
-static double psnr_rgb(const float* a, const float* a_ch, int ac, const float* b, size_t n_floats) {
-  (void)a_ch; (void)ac;
-  double se = 0.0, mx = 0.0, sa = 0.0;
-  for (size_t i = 0; i < n_floats; i++) {
-    double d = (double)clampf(a[i], 0.0f, 1.0f) - (double)clampf(b[i], 0.0f, 1.0f);
-    se += d * d;
-    if (fabs(d) > mx) mx = fabs(d);
-    sa += fabs(d);
+static size_t file_size(const char* p) {
+  struct stat st;
+  if (stat(p, &st) != 0) return 0;
+  return (size_t)st.st_size;
+}
+
+/* one warp/blend pass into dst */
+static int run_warp(GLuint prog, GLuint t_prev, GLuint t_next, GLuint t_flow,
+                    int W, int H, int FW, int FH, float max_flow, float blend, target_t* dst) {
+  glUseProgram(prog);
+  glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, t_prev);
+  glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, t_next);
+  glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, t_flow);
+  glUniform1i(glGetUniformLocation(prog, "uPrev"), 0);
+  glUniform1i(glGetUniformLocation(prog, "uNext"), 1);
+  glUniform1i(glGetUniformLocation(prog, "uFlow"), 2);
+  glUniform2f(glGetUniformLocation(prog, "uSize"), (float)W, (float)H);
+  glUniform2f(glGetUniformLocation(prog, "uFlowSize"), (float)FW, (float)FH);
+  glUniform1f(glGetUniformLocation(prog, "uMaxFlow"), max_flow);
+  glUniform1f(glGetUniformLocation(prog, "uBlend"), blend);
+  DBG("warp uniforms uSize=(%d,%d) uFlowSize=(%d,%d) max_flow=%.3f blend=%.3f",
+      W, H, FW, FH, max_flow, blend);
+  draw_into(dst);
+  glFinish();
+  GLenum e = glGetError();
+  if (e != GL_NO_ERROR) { LOGI("warp pass glError 0x%x", e); return -1; }
+  return 0;
+}
+
+/* ---- self-calibrating row order probe -------------------------------------
+ * prev encodes its row index, next = prev, flow = 0 -> warp must copy prev.
+ * If the first readback row holds 1.0 instead of 0.0, rows come out bottom-up. */
+static int probe_orientation(GLuint prog) {
+  const int N = 8;
+  float prev[8 * 8 * 3];
+  uint16_t ph[8 * 8 * 3], fh2[8 * 8 * 2];
+  for (int y = 0; y < N; y++)
+    for (int x = 0; x < N; x++)
+      for (int c = 0; c < 3; c++) prev[(y * N + x) * 3 + c] = (float)y / (float)(N - 1);
+  pack_rgb16f(prev, N * N, 3, ph);
+  for (int i = 0; i < N * N * 2; i++) fh2[i] = f32_to_f16(0.0f);
+
+  GLuint tp = tex_make(N, N, GL_RGB16F, GL_RGB, GL_HALF_FLOAT, ph);
+  GLuint tn = tex_make(N, N, GL_RGB16F, GL_RGB, GL_HALF_FLOAT, ph);
+  GLuint tf = tex_make(N, N, GL_RG16F, GL_RG, GL_HALF_FLOAT, fh2);
+  target_t dst; memset(&dst, 0, sizeof(dst));
+  int flip = 0;
+  if (target_make(&dst, N, N) == 0 && run_warp(prog, tp, tn, tf, N, N, N, N, 0.0f, 0.5f, &dst) == 0) {
+    float* out = (float*)malloc((size_t)N * N * 4u * sizeof(float));
+    if (target_read(&dst, out) == 0) {
+      float r0 = out[0], rl = out[(size_t)(N - 1) * N * 4u];
+      flip = (r0 > 0.5f && rl < 0.5f) ? 1 : 0;
+      LOGI("orientation probe: readback row0=%.3f row%d=%.3f -> %s", r0, N - 1, rl,
+           flip ? "BOTTOM-UP (rows will be flipped)" : "TOP-DOWN (no flip)");
+    }
+    free(out);
+  } else {
+    LOGI("orientation probe: render failed, assuming top-down");
   }
-  double mse = se / (double)n_floats;
-  printf("compare: psnr=%.2f dB  max_abs_diff=%.5f  mean_abs_diff=%.6f  (n=%zu)\n",
-         mse < 1e-12 ? 99.0 : -10.0 * log10(mse), mx, sa / (double)n_floats, n_floats);
-  return mse;
+  glDeleteTextures(1, &tp); glDeleteTextures(1, &tn); glDeleteTextures(1, &tf);
+  if (dst.tex) glDeleteTextures(1, &dst.tex);
+  if (dst.fbo) glDeleteFramebuffers(1, &dst.fbo);
+  return flip;
+}
+
+/* ---- built-in self tests -------------------------------------------------- */
+static int run_selftest(GLuint prog, int flip) {
+  const int W = 64, H = 32, FW = 64, FH = 32;
+  int fails = 0;
+  float* prev = (float*)malloc((size_t)W * H * 3u * sizeof(float));
+  float* next = (float*)malloc((size_t)W * H * 3u * sizeof(float));
+  float* flow = (float*)malloc((size_t)FW * FH * 2u * sizeof(float));
+  float* want = (float*)malloc((size_t)W * H * 3u * sizeof(float));
+  uint16_t* ph = (uint16_t*)malloc((size_t)W * H * 3u * 2u);
+  uint16_t* nh = (uint16_t*)malloc((size_t)W * H * 3u * 2u);
+  uint16_t* fh2 = (uint16_t*)malloc((size_t)FW * FH * 2u * 2u);
+  float* got = (float*)malloc((size_t)W * H * 4u * sizeof(float));
+  char buf[200];
+  target_t dst; memset(&dst, 0, sizeof(dst));
+  if (target_make(&dst, W, H) != 0) { printf("[selftest] cannot create %dx%d target\n", W, H); return 1; }
+  GLuint tp = 0, tn = 0, tf = 0;
+
+  /* case 1: row order (prev row0 = 0.0, row1 = 1.0, flow = 0) */
+  for (int y = 0; y < H; y++)
+    for (int x = 0; x < W; x++)
+      for (int c = 0; c < 3; c++) {
+        float v = (y == 0) ? 0.0f : (y == 1 ? 1.0f : 0.25f + 0.5f * (float)y / (float)H);
+        prev[(y * W + x) * 3 + c] = v; next[(y * W + x) * 3 + c] = v;
+      }
+  memset(flow, 0, (size_t)FW * FH * 2u * sizeof(float));
+  pack_rgb16f(prev, W * H, 3, ph); pack_rgb16f(next, W * H, 3, nh);
+  for (size_t i = 0; i < (size_t)FW * FH * 2u; i++) fh2[i] = f32_to_f16(0.0f);
+  tp = tex_make(W, H, GL_RGB16F, GL_RGB, GL_HALF_FLOAT, ph);
+  tn = tex_make(W, H, GL_RGB16F, GL_RGB, GL_HALF_FLOAT, nh);
+  tf = tex_make(FW, FH, GL_RG16F, GL_RG, GL_HALF_FLOAT, fh2);
+  run_warp(prog, tp, tn, tf, W, H, FW, FH, 64.0f, 0.5f, &dst);
+  target_read(&dst, got);
+  if (flip) flip_rows_rgba(got, W, H);
+  snprintf(buf, sizeof(buf), "row0=%.4f (want 0.0000) row1=%.4f (want 1.0000)", got[0], got[(size_t)W * 4u]);
+  int ok1 = fabsf(got[0]) < 2e-3f && fabsf(got[(size_t)W * 4u] - 1.0f) < 2e-3f;
+  printf("[selftest] %-40s %s  %s\n", "1. row order (flow=0 copies prev)", ok1 ? "PASS" : "FAIL", buf);
+  fails += ok1 ? 0 : 1;
+
+  /* case 2: constant blend 0.2 / 0.8 with flow 0 -> 0.5 everywhere */
+  for (int i = 0; i < W * H * 3; i++) { prev[i] = 0.2f; next[i] = 0.8f; }
+  pack_rgb16f(prev, W * H, 3, ph); pack_rgb16f(next, W * H, 3, nh);
+  glDeleteTextures(1, &tp); glDeleteTextures(1, &tn);
+  tp = tex_make(W, H, GL_RGB16F, GL_RGB, GL_HALF_FLOAT, ph);
+  tn = tex_make(W, H, GL_RGB16F, GL_RGB, GL_HALF_FLOAT, nh);
+  run_warp(prog, tp, tn, tf, W, H, FW, FH, 64.0f, 0.5f, &dst);
+  target_read(&dst, got);
+  double mn = 1.0, mx = 0.0;
+  for (size_t i = 0; i < (size_t)W * H; i++)
+    for (int c = 0; c < 3; c++) {
+      double v = got[i * 4 + c];
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
+    }
+  snprintf(buf, sizeof(buf), "min=%.4f max=%.4f (want 0.5000 +-0.001)", mn, mx);
+  int ok2 = fabs(mn - 0.5) < 1e-3 && fabs(mx - 0.5) < 1e-3;
+  printf("[selftest] %-40s %s  %s\n", "2. constant blend (0.2,0.8)->0.5", ok2 ? "PASS" : "FAIL", buf);
+  fails += ok2 ? 0 : 1;
+
+  /* case 3: GPU vs CPU oracle with a structured flow field */
+  for (int y = 0; y < H; y++)
+    for (int x = 0; x < W; x++)
+      for (int c = 0; c < 3; c++) {
+        prev[(y * W + x) * 3 + c] = 0.10f + 0.60f * (float)x / (float)W + 0.20f * (float)c / 3.0f;
+        next[(y * W + x) * 3 + c] = 0.90f - 0.50f * (float)y / (float)H + 0.10f * (float)c / 3.0f;
+      }
+  for (int y = 0; y < FH; y++)
+    for (int x = 0; x < FW; x++) {
+      flow[(y * FW + x) * 2 + 0] = 3.0f * sinf((float)x * 0.3f);
+      flow[(y * FW + x) * 2 + 1] = 2.0f * cosf((float)y * 0.4f);
+    }
+  pack_rgb16f(prev, W * H, 3, ph); pack_rgb16f(next, W * H, 3, nh);
+  for (size_t i = 0; i < (size_t)FW * FH * 2u; i++) fh2[i] = f32_to_f16(flow[i]);
+  glDeleteTextures(1, &tp); glDeleteTextures(1, &tn); glDeleteTextures(1, &tf);
+  tp = tex_make(W, H, GL_RGB16F, GL_RGB, GL_HALF_FLOAT, ph);
+  tn = tex_make(W, H, GL_RGB16F, GL_RGB, GL_HALF_FLOAT, nh);
+  tf = tex_make(FW, FH, GL_RG16F, GL_RG, GL_HALF_FLOAT, fh2);
+  run_warp(prog, tp, tn, tf, W, H, FW, FH, 64.0f, 0.5f, &dst);
+  target_read(&dst, got);
+  if (flip) flip_rows_rgba(got, W, H);
+  {
+    float* gpu_rgb = (float*)malloc((size_t)W * H * 3u * sizeof(float));
+    for (size_t i = 0; i < (size_t)W * H; i++)
+      for (int c = 0; c < 3; c++) gpu_rgb[i * 3 + c] = got[i * 4 + c];
+    cpu_mid_ref(prev, next, 3, W, H, flow, FW, FH, 64.0f, 0.5f, want);
+    double se = 0.0;
+    size_t n3 = (size_t)W * H * 3u;
+    for (size_t i = 0; i < n3; i++) {
+      double d = (double)clampf(gpu_rgb[i], 0.0f, 1.0f) - (double)clampf(want[i], 0.0f, 1.0f);
+      se += d * d;
+    }
+    double mse = se / (double)n3;
+    double ps = mse < 1e-12 ? 99.0 : -10.0 * log10(mse);
+    int ok3 = ps >= 45.0;
+    printf("[selftest] %-40s %s  psnr=%.1f dB (want >=45)\n", "3. GPU vs CPU oracle", ok3 ? "PASS" : "FAIL", ps);
+    fails += ok3 ? 0 : 1;
+    free(gpu_rgb);
+  }
+
+  glDeleteTextures(1, &tp); glDeleteTextures(1, &tn); glDeleteTextures(1, &tf);
+  glDeleteFramebuffers(1, &dst.fbo); glDeleteTextures(1, &dst.tex);
+  free(prev); free(next); free(flow); free(want); free(ph); free(nh); free(fh2); free(got);
+  return fails;
 }
 
 int main(int argc, char** argv) {
   opts_t o;
   memset(&o, 0, sizeof(o));
-  o.W = 256; o.H = 256; o.FW = 256; o.FH = 128; o.in_ch = 3;
+  o.FW = 256; o.FH = 128; o.in_ch = 3;
   o.max_flow = 64.0f; o.blend = 0.5f; o.sharp = 0.35f; o.ring_lo = 1.35f; o.ring_hi = 2.35f;
+  o.flip_mode = -1;
 
   for (int i = 1; i < argc; i++) {
-    if (!strcmp(argv[i], "--prev") && i + 1 < argc) o.prev = argv[++i];
-    else if (!strcmp(argv[i], "--next") && i + 1 < argc) o.next = argv[++i];
-    else if (!strcmp(argv[i], "--flow") && i + 1 < argc) o.flow = argv[++i];
-    else if (!strcmp(argv[i], "--out") && i + 1 < argc) o.out = argv[++i];
-    else if (!strcmp(argv[i], "--raw-out") && i + 1 < argc) o.raw_out = argv[++i];
-    else if (!strcmp(argv[i], "--compare") && i + 1 < argc) o.compare = argv[++i];
-    else if (!strcmp(argv[i], "--hud-masks") && i + 1 < argc) o.hud_json = argv[++i];
-    else if (!strcmp(argv[i], "--hud") && i + 1 < argc) o.hud_inline = argv[++i];
-    else if (!strcmp(argv[i], "--sr-out") && i + 1 < argc) o.sr_out = argv[++i];
-    else if (!strcmp(argv[i], "--sr-raw") && i + 1 < argc) o.sr_raw = argv[++i];
-    else if (!strcmp(argv[i], "--shaders") && i + 1 < argc) o.shader_dir = argv[++i];
-    else if (!strcmp(argv[i], "--w") && i + 1 < argc) o.W = atoi(argv[++i]);
-    else if (!strcmp(argv[i], "--h") && i + 1 < argc) o.H = atoi(argv[++i]);
-    else if (!strcmp(argv[i], "--flow-w") && i + 1 < argc) o.FW = atoi(argv[++i]);
-    else if (!strcmp(argv[i], "--flow-h") && i + 1 < argc) o.FH = atoi(argv[++i]);
-    else if (!strcmp(argv[i], "--in-ch") && i + 1 < argc) o.in_ch = atoi(argv[++i]);
-    else if (!strcmp(argv[i], "--max-flow") && i + 1 < argc) o.max_flow = (float)atof(argv[++i]);
-    else if (!strcmp(argv[i], "--blend") && i + 1 < argc) o.blend = (float)atof(argv[++i]);
-    else if (!strcmp(argv[i], "--sharp") && i + 1 < argc) o.sharp = (float)atof(argv[++i]);
-    else if (!strcmp(argv[i], "--ring-lo") && i + 1 < argc) o.ring_lo = (float)atof(argv[++i]);
-    else if (!strcmp(argv[i], "--ring-hi") && i + 1 < argc) o.ring_hi = (float)atof(argv[++i]);
-    else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(); return 0; }
+    const char* a = argv[i];
+    if (!strcmp(a, "--prev") && i + 1 < argc) o.prev = argv[++i];
+    else if (!strcmp(a, "--next") && i + 1 < argc) o.next = argv[++i];
+    else if (!strcmp(a, "--flow") && i + 1 < argc) o.flow = argv[++i];
+    else if (!strcmp(a, "--out") && i + 1 < argc) o.out = argv[++i];
+    else if (!strcmp(a, "--raw-out") && i + 1 < argc) o.raw_out = argv[++i];
+    else if (!strcmp(a, "--compare") && i + 1 < argc) o.compare = argv[++i];
+    else if (!strcmp(a, "--cpu-ref-out") && i + 1 < argc) o.cpu_ref_out = argv[++i];
+    else if (!strcmp(a, "--cpu-ref")) o.cpu_ref = 1;
+    else if (!strcmp(a, "--cpu-only")) o.cpu_only = 1;
+    else if (!strcmp(a, "--selftest")) o.selftest = 1;
+    else if (!strcmp(a, "--debug")) g_debug = 1;
+    else if (!strcmp(a, "--flip-rows")) o.flip_mode = 1;
+    else if (!strcmp(a, "--no-flip-rows")) o.flip_mode = 0;
+    else if (!strcmp(a, "--hud-masks") && i + 1 < argc) o.hud_json = argv[++i];
+    else if (!strcmp(a, "--hud") && i + 1 < argc) o.hud_inline = argv[++i];
+    else if (!strcmp(a, "--sr-out") && i + 1 < argc) o.sr_out = argv[++i];
+    else if (!strcmp(a, "--sr-raw") && i + 1 < argc) o.sr_raw = argv[++i];
+    else if (!strcmp(a, "--shaders") && i + 1 < argc) o.shader_dir = argv[++i];
+    else if (!strcmp(a, "--w") && i + 1 < argc) o.W = atoi(argv[++i]);
+    else if (!strcmp(a, "--h") && i + 1 < argc) o.H = atoi(argv[++i]);
+    else if (!strcmp(a, "--flow-w") && i + 1 < argc) o.FW = atoi(argv[++i]);
+    else if (!strcmp(a, "--flow-h") && i + 1 < argc) o.FH = atoi(argv[++i]);
+    else if (!strcmp(a, "--in-ch") && i + 1 < argc) o.in_ch = atoi(argv[++i]);
+    else if (!strcmp(a, "--max-flow") && i + 1 < argc) o.max_flow = (float)atof(argv[++i]);
+    else if (!strcmp(a, "--blend") && i + 1 < argc) o.blend = (float)atof(argv[++i]);
+    else if (!strcmp(a, "--sharp") && i + 1 < argc) o.sharp = (float)atof(argv[++i]);
+    else if (!strcmp(a, "--ring-lo") && i + 1 < argc) o.ring_lo = (float)atof(argv[++i]);
+    else if (!strcmp(a, "--ring-hi") && i + 1 < argc) o.ring_hi = (float)atof(argv[++i]);
+    else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(); return 0; }
   }
-  if (!o.prev || !o.next || !o.flow || !o.out) { usage(); return 2; }
-  if (o.in_ch != 3 && o.in_ch != 4) { fprintf(stderr, "in-ch must be 3 or 4\n"); return 2; }
+  if (o.in_ch != 3 && o.in_ch != 4) { fprintf(stderr, "--in-ch must be 3 or 4\n"); return 2; }
 
-  double t_start = now_ms();
-  /* ---- CPU side: load raw inputs ---- */
-  float* prev_f = (float*)malloc((size_t)o.W * o.H * o.in_ch * sizeof(float));
-  float* next_f = (float*)malloc((size_t)o.W * o.H * o.in_ch * sizeof(float));
-  float* flow_f = (float*)malloc((size_t)o.FW * o.FH * 2u * sizeof(float));
-  if (!prev_f || !next_f || !flow_f) { fprintf(stderr, "oom\n"); return 1; }
-  if (read_floats(o.prev, prev_f, (size_t)o.W * o.H * o.in_ch) != 0) return 1;
-  if (read_floats(o.next, next_f, (size_t)o.W * o.H * o.in_ch) != 0) return 1;
-  if (read_floats(o.flow, flow_f, (size_t)o.FW * o.FH * 2u) != 0) return 1;
-  size_t n_px = (size_t)o.W * o.H;
-  uint16_t* prev_h = (uint16_t*)malloc(n_px * 3u * 2u);
-  uint16_t* next_h = (uint16_t*)malloc(n_px * 3u * 2u);
-  uint16_t* flow_h = (uint16_t*)malloc((size_t)o.FW * o.FH * 2u * 2u);
-  pack_rgb16f(prev_f, (int)n_px, o.in_ch, prev_h);
-  pack_rgb16f(next_f, (int)n_px, o.in_ch, next_h);
-  for (size_t i = 0; i < (size_t)o.FW * o.FH * 2u; i++) flow_h[i] = f32_to_f16(flow_f[i]);
-  free(prev_f); free(next_f); free(flow_f);
+  const int have_inputs = o.prev && o.next && o.flow;
+  if (!o.selftest && !have_inputs) { usage(); return 2; }
+  if (!o.selftest && !o.out && !o.raw_out && !o.cpu_only && !o.cpu_ref) {
+    fprintf(stderr, "need one output or check mode: --out ppm / --raw-out raw / --cpu-ref / --cpu-only\n");
+    if (o.compare) fprintf(stderr, "  --compare needs --raw-out (it diffs the GPU full-res frame against a *.mid.raw)\n");
+    return 2;
+  }
+
+  /* ---- size resolution --------------------------------------------------- */
+  if (have_inputs && (o.W <= 0 || o.H <= 0)) {
+    size_t per_ch = file_size(o.prev) / 4u / (size_t)o.in_ch;
+    if (per_ch == (size_t)o.FW * (size_t)o.FH) {
+      o.W = o.FW; o.H = o.FH;
+    } else {
+      int w = (int)lrintf(sqrtf((float)per_ch * (float)o.FW / (float)o.FH));
+      int h = w > 0 ? (int)(per_ch / (size_t)w) : 0;
+      if (w > 0 && (size_t)w * (size_t)h == per_ch) { o.W = w; o.H = h; }
+      else { o.W = 256; o.H = 256; }
+    }
+    LOGI("frame size auto-detected: %dx%d (in_ch=%d, %zu B)", o.W, o.H, o.in_ch, file_size(o.prev));
+  }
+  if (have_inputs) {
+    size_t need = (size_t)o.W * o.H * (size_t)o.in_ch * 4u;
+    if (file_size(o.prev) != need || file_size(o.next) != need)
+      LOGI("warning: prev/next are %zu/%zu B, expected %zu B for %dx%d ch%d",
+           file_size(o.prev), file_size(o.next), need, o.W, o.H, o.in_ch);
+    size_t nfl = (size_t)o.FW * o.FH * 2u * 4u;
+    if (file_size(o.flow) != nfl)
+      LOGI("warning: flow is %zu B, expected %zu B for %dx%dx2", file_size(o.flow), nfl, o.FW, o.FH);
+  }
+
+  size_t n_px = (size_t)o.W * (size_t)o.H, n_rgb = n_px * 3u;
+  float *prev_f = NULL, *next_f = NULL, *flow_f = NULL;
+  if (have_inputs) {
+    prev_f = (float*)malloc(n_px * (size_t)o.in_ch * sizeof(float));
+    next_f = (float*)malloc(n_px * (size_t)o.in_ch * sizeof(float));
+    flow_f = (float*)malloc((size_t)o.FW * o.FH * 2u * sizeof(float));
+    if (!prev_f || !next_f || !flow_f) { fprintf(stderr, "oom\n"); return 1; }
+    if (read_floats(o.prev, prev_f, n_px * (size_t)o.in_ch) != 0) return 1;
+    if (read_floats(o.next, next_f, n_px * (size_t)o.in_ch) != 0) return 1;
+    if (read_floats(o.flow, flow_f, (size_t)o.FW * o.FH * 2u) != 0) return 1;
+  }
+
+  /* ---- CPU-only mode (no EGL) ---- */
+  if (o.cpu_only) {
+    float* ref = (float*)malloc(n_rgb * sizeof(float));
+    double t0 = now_ms();
+    cpu_mid_ref(prev_f, next_f, o.in_ch, o.W, o.H, flow_f, o.FW, o.FH, o.max_flow, o.blend, ref);
+    LOGI("cpu oracle: %.1f ms", now_ms() - t0);
+    if (o.cpu_ref_out) {
+      FILE* f = fopen(o.cpu_ref_out, "wb");
+      if (!f) { fprintf(stderr, "cannot write %s\n", o.cpu_ref_out); return 1; }
+      fwrite(ref, sizeof(float), n_rgb, f); fclose(f);
+    }
+    if (o.compare) {
+      size_t n = file_size(o.compare) / 4u;
+      if (n == n_rgb) {
+        float* ext = (float*)malloc(n_rgb * sizeof(float));
+        read_floats(o.compare, ext, n);
+        psnr_vs(ref, ext, n_rgb);
+        free(ext);
+      } else {
+        printf("compare skipped: %s has %zu floats, oracle produced %zu (%dx%d x3)\n",
+               o.compare, n, n_rgb, o.W, o.H);
+      }
+    }
+    free(ref); free(prev_f); free(next_f); free(flow_f);
+    return 0;
+  }
 
   /* ---- GPU ---- */
   double t_gpu0 = now_ms();
-  if (gpu_init() != 0) { fprintf(stderr, "[gpu] EGL/GLES3 init failed (no GPU/EGL on this host?)\n"); return 1; }
+  if (gpu_init() != 0) { fprintf(stderr, "[gpu] EGL/GLES3 init failed\n"); return 1; }
   quad_init();
 
   char* warp_s = load_shader(o.shader_dir, "warp_blend.frag", WARP_FRAG_SRC);
@@ -489,6 +814,27 @@ int main(int argc, char** argv) {
   free(warp_s); free(hud_s); free(sr_s);
   if (!p_warp || !p_hud || !p_sr) { fprintf(stderr, "[gpu] shader build failed\n"); return 1; }
 
+  if (o.flip_mode >= 0) {
+    g_flip_rows = o.flip_mode;
+    LOGI("row order forced by CLI: %s", g_flip_rows ? "flip" : "no flip");
+  } else {
+    g_flip_rows = probe_orientation(p_warp);
+  }
+
+  if (o.selftest) {
+    int fails = run_selftest(p_warp, g_flip_rows);
+    printf("[selftest] %s (%d failure(s))\n", fails ? "FAILED" : "ALL PASS", fails);
+    gpu_shutdown();
+    return fails ? 1 : 0;
+  }
+
+  uint16_t* prev_h = (uint16_t*)malloc(n_px * 3u * 2u);
+  uint16_t* next_h = (uint16_t*)malloc(n_px * 3u * 2u);
+  uint16_t* flow_h = (uint16_t*)malloc((size_t)o.FW * o.FH * 2u * 2u);
+  pack_rgb16f(prev_f, (int)n_px, o.in_ch, prev_h);
+  pack_rgb16f(next_f, (int)n_px, o.in_ch, next_h);
+  for (size_t i = 0; i < (size_t)o.FW * o.FH * 2u; i++) flow_h[i] = f32_to_f16(flow_f[i]);
+
   GLuint t_prev = tex_make(o.W, o.H, GL_RGB16F, GL_RGB, GL_HALF_FLOAT, prev_h);
   GLuint t_next = tex_make(o.W, o.H, GL_RGB16F, GL_RGB, GL_HALF_FLOAT, next_h);
   GLuint t_flow = tex_make(o.FW, o.FH, GL_RG16F, GL_RG, GL_HALF_FLOAT, flow_h);
@@ -498,26 +844,10 @@ int main(int argc, char** argv) {
   memset(&mid_t, 0, sizeof(mid_t)); memset(&hud_t, 0, sizeof(hud_t)); memset(&sr_t, 0, sizeof(sr_t));
   if (target_make(&mid_t, o.W, o.H) != 0) return 1;
 
-  /* ---- pass 1: warp + blend ---- */
   double t0 = now_ms();
-  glUseProgram(p_warp);
-  glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, t_prev);
-  glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, t_next);
-  glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, t_flow);
-  glUniform1i(glGetUniformLocation(p_warp, "uPrev"), 0);
-  glUniform1i(glGetUniformLocation(p_warp, "uNext"), 1);
-  glUniform1i(glGetUniformLocation(p_warp, "uFlow"), 2);
-  glUniform2f(glGetUniformLocation(p_warp, "uSize"), (float)o.W, (float)o.H);
-  glUniform2f(glGetUniformLocation(p_warp, "uFlowSize"), (float)o.FW, (float)o.FH);
-  glUniform1f(glGetUniformLocation(p_warp, "uMaxFlow"), o.max_flow);
-  glUniform1f(glGetUniformLocation(p_warp, "uBlend"), o.blend);
-  draw_into(&mid_t);
-  glFinish();
+  if (run_warp(p_warp, t_prev, t_next, t_flow, o.W, o.H, o.FW, o.FH, o.max_flow, o.blend, &mid_t) != 0) return 1;
   double warp_ms = now_ms() - t0;
-  GLenum ge = glGetError();
-  if (ge != GL_NO_ERROR) LOGI("pass1 glError 0x%x", ge);
 
-  /* ---- pass 2: HUD mask (optional) ---- */
   target_t* final_t = &mid_t;
   float hud_rects[16][4];
   int hud_n = 0;
@@ -545,25 +875,49 @@ int main(int argc, char** argv) {
     LOGI("hud pass: %d rect(s), %.2f ms", hud_n, hud_ms);
   }
 
-  /* ---- readback mid ---- */
   float* mid_rgba = (float*)malloc(n_px * 4u * sizeof(float));
   if (!mid_rgba) return 1;
   if (target_read(final_t, mid_rgba) != 0) { fprintf(stderr, "[gpu] readback failed\n"); return 1; }
-  double t_gpu1 = now_ms();
-  if (write_ppm(o.out, mid_rgba, o.W, o.H) != 0) return 1;
+  if (g_flip_rows) flip_rows_rgba(mid_rgba, o.W, o.H);
+
+  float* gpu_rgb = (float*)malloc(n_rgb * sizeof(float));
+  for (size_t i = 0; i < n_px; i++)
+    for (int c = 0; c < 3; c++) gpu_rgb[i * 3 + c] = mid_rgba[i * 4 + c];
+
+  if (o.out && write_ppm(o.out, mid_rgba, o.W, o.H) != 0) return 1;
   if (o.raw_out) write_raw_rgb(o.raw_out, mid_rgba, o.W, o.H);
 
-  if (o.compare) {
-    float* cpu = (float*)malloc(n_px * 3u * sizeof(float));
-    if (read_floats(o.compare, cpu, n_px * 3u) != 0) { free(cpu); return 1; }
-    float* gpu_rgb = (float*)malloc(n_px * 3u * sizeof(float));
-    for (size_t i = 0; i < n_px; i++)
-      for (int c = 0; c < 3; c++) gpu_rgb[i * 3 + c] = mid_rgba[i * 4 + c];
-    psnr_rgb(gpu_rgb, NULL, 0, cpu, n_px * 3u);
-    free(cpu); free(gpu_rgb);
+  if (o.cpu_ref) {
+    float* ref = (float*)malloc(n_rgb * sizeof(float));
+    cpu_mid_ref(prev_f, next_f, o.in_ch, o.W, o.H, flow_f, o.FW, o.FH, o.max_flow, o.blend, ref);
+    printf("gpu vs cpu oracle (%dx%d): ", o.W, o.H);
+    psnr_vs(gpu_rgb, ref, n_rgb);
+    if (o.cpu_ref_out) {
+      FILE* f = fopen(o.cpu_ref_out, "wb");
+      if (f) { fwrite(ref, sizeof(float), n_rgb, f); fclose(f); }
+    }
+    free(ref);
   }
 
-  /* ---- pass 3: sr_lite 2x (optional) ---- */
+  if (o.compare) {
+    size_t n = file_size(o.compare) / 4u;
+    if (n == n_rgb) {
+      float* ext = (float*)malloc(n_rgb * sizeof(float));
+      read_floats(o.compare, ext, n);
+      printf("gpu vs %s (%dx%d): ", o.compare, o.W, o.H);
+      psnr_vs(gpu_rgb, ext, n_rgb);
+      free(ext);
+    } else {
+      printf("compare skipped: %s has %zu floats, this run produced %zu (%dx%d x3)\n",
+             o.compare, n, n_rgb, o.W, o.H);
+      printf("  hint: *.mid.raw from cfss_offline --synth is %dx%d (full res). Compare it against a\n",
+             o.W * 2, o.H * 2);
+      printf("  full-res run (--w %d --h %d with 256x256x3 frames), or use --cpu-ref for a\n",
+             o.W * 2, o.H * 2);
+      printf("  same-size self check.\n");
+    }
+  }
+
   double sr_ms = 0.0;
   if (o.sr_out || o.sr_raw) {
     if (target_make(&sr_t, o.W * 2, o.H * 2) != 0) return 1;
@@ -578,22 +932,22 @@ int main(int argc, char** argv) {
     draw_into(&sr_t);
     glFinish();
     sr_ms = now_ms() - t0;
-    size_t n2 = (size_t)o.W * 2 * (size_t)o.H * 2 * 4u;
-    float* sr_rgba = (float*)malloc(n2 * sizeof(float));
+    float* sr_rgba = (float*)malloc((size_t)(o.W * 2) * (size_t)(o.H * 2) * 4u * sizeof(float));
     if (target_read(&sr_t, sr_rgba) != 0) { fprintf(stderr, "[gpu] sr readback failed\n"); return 1; }
+    if (g_flip_rows) flip_rows_rgba(sr_rgba, o.W * 2, o.H * 2);
     if (o.sr_out) write_ppm(o.sr_out, sr_rgba, o.W * 2, o.H * 2);
     if (o.sr_raw) write_raw_rgb(o.sr_raw, sr_rgba, o.W * 2, o.H * 2);
     free(sr_rgba);
-    LOGI("sr_lite pass: %.2f ms -> %dx%d (sharp=%.2f ring=%.2f/%.2f)", sr_ms, o.W * 2, o.H * 2, o.sharp, o.ring_lo, o.ring_hi);
+    LOGI("sr_lite pass: %.2f ms -> %dx%d", sr_ms, o.W * 2, o.H * 2);
   }
 
-  printf("gpu_mid_ms=%.2f hud_ms=%.2f sr_lite_ms=%.2f total_ms=%.2f hud_rects=%d out=%s\n",
-         warp_ms, hud_ms, sr_ms, now_ms() - t_start, hud_n, o.out);
+  printf("gpu_mid_ms=%.2f hud_ms=%.2f sr_lite_ms=%.2f total_ms=%.2f hud_rects=%d flip_rows=%d size=%dx%d flow=%dx%d\n",
+         warp_ms, hud_ms, sr_ms, now_ms() - t_gpu0, hud_n, g_flip_rows, o.W, o.H, o.FW, o.FH);
 
-  free(mid_rgba);
+  free(mid_rgba); free(gpu_rgb);
+  free(prev_f); free(next_f); free(flow_f);
   glDeleteProgram(p_warp); glDeleteProgram(p_hud); glDeleteProgram(p_sr);
   glDeleteTextures(1, &t_prev); glDeleteTextures(1, &t_next); glDeleteTextures(1, &t_flow);
   gpu_shutdown();
-  (void)t_gpu0; (void)t_gpu1;
   return 0;
 }

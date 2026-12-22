@@ -25,6 +25,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <time.h>
@@ -668,6 +669,92 @@ static int dump_output(session_t* s, const char* out_path, int as_fp32) {
   return rc;
 }
 
+/* --------------------------------------------------- fast io (mem / fd) -- */
+/* Every fast path keeps the same layout: [in: float32, n_in*4][out: float32, n_out*4].
+ * The daemon writes the output right after the input, so one mmap (or one pair of
+ * fds) replaces the open/read/write/close dance of the file based commands. */
+
+static size_t in_feed_bytes(session_t* s) { return tensor_elements(&s->inputs[0]) * 4u; }
+
+/* copy the output tensor (optionally converting fp16 -> fp32) into a caller buffer */
+static int output_to_mem(session_t* s, uint8_t* out, size_t cap, int as_fp32, size_t* written) {
+  Qnn_Tensor_t* t = &s->outputs[0];
+  Qnn_DataType_t dt = t->version == QNN_TENSOR_VERSION_1 ? t->v1.dataType : t->v2.dataType;
+  size_t n = tensor_elements(t);
+  void* src = t->version == QNN_TENSOR_VERSION_1 ? t->v1.clientBuf.data : t->v2.clientBuf.data;
+  size_t need;
+  if (dt == QNN_DATATYPE_FLOAT_32) need = n * 4;
+  else if (dt == QNN_DATATYPE_FLOAT_16) need = as_fp32 ? n * 4 : n * 2;
+  else if (dt == QNN_DATATYPE_UFIXED_POINT_8 || dt == QNN_DATATYPE_UINT_8) need = n;
+  else return -1;
+  if (need > cap) { LOGE("output too small: %zu < %zu", cap, need); return -1; }
+  if (dt == QNN_DATATYPE_FLOAT_32) {
+    memcpy(out, src, need);
+  } else if (dt == QNN_DATATYPE_FLOAT_16 && as_fp32) {
+    const uint16_t* h = (const uint16_t*)src;
+    float* d = (float*)out;
+    for (size_t i = 0; i < n; i++) d[i] = f16_to_f32(h[i]);
+  } else {
+    memcpy(out, src, need);
+  }
+  if (written) *written = need;
+  return 0;
+}
+
+static int exec_graph(session_t* s, double* ms_out) {
+  QNN_INTERFACE_VER_TYPE api = g_qnn_if->QNN_INTERFACE_VER_NAME;
+  uint64_t t0 = now_us();
+  Qnn_ErrorHandle_t qrc = api.graphExecute(s->graph, s->inputs, s->num_in, s->outputs, s->num_out,
+                                           NULL, NULL);
+  uint64_t dt = now_us() - t0;
+  if (qrc != QNN_SUCCESS) { LOGE("graphExecute failed 0x%llx", (unsigned long long)qrc); return 3; }
+  if (ms_out) *ms_out = (double)dt / 1000.0;
+  return 0;
+}
+
+/* one inference from any float32 input view straight into a memory buffer */
+static int infer_mem(session_t* s, const uint8_t* in, size_t in_size, uint8_t* out, size_t out_cap,
+                     int as_fp32, double* ms_out, size_t* out_len) {
+  if (fill_input(s, in, in_size) != 0) return 2;
+  int rc = exec_graph(s, ms_out);
+  if (rc != 0) return rc;
+  return output_to_mem(s, out, out_cap, as_fp32, out_len) == 0 ? 0 : 4;
+}
+
+/* -- shared memory: one mmap per (model, path), remapped only if the path changes -- */
+typedef struct {
+  char path[256];
+  size_t len;
+  void* addr;
+} mmap_cache_t;
+
+static void mmap_release(mmap_cache_t* m) {
+  if (m->addr) munmap(m->addr, m->len);
+  m->addr = NULL; m->len = 0; m->path[0] = 0;
+}
+
+static int mmap_get(mmap_cache_t* m, const char* path, size_t need, void** addr) {
+  if (m->addr && strcmp(m->path, path) == 0 && m->len >= need) { *addr = m->addr; return 0; }
+  mmap_release(m);
+  int fd = open(path, O_RDWR | O_CREAT, 0666);
+  if (fd < 0) { LOGE("mmap: open %s: %s", path, strerror(errno)); return -1; }
+  struct stat stbuf;
+  if (fstat(fd, &stbuf) != 0) { close(fd); return -1; }
+  if ((size_t)stbuf.st_size < need) {
+    if (ftruncate(fd, (off_t)need) != 0) {
+      LOGE("mmap: ftruncate %s to %zu: %s", path, need, strerror(errno));
+      close(fd); return -1;
+    }
+  }
+  void* a = mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  if (a == MAP_FAILED) { LOGE("mmap: %s: %s", path, strerror(errno)); return -1; }
+  m->addr = a; m->len = need;
+  snprintf(m->path, sizeof(m->path), "%s", path);
+  *addr = a;
+  return 0;
+}
+
 /* --------------------------------------------------------------- commands */
 static const char* default_lib_dir(void) {
   if (g_opt.qnn_lib_dir) return g_opt.qnn_lib_dir;
@@ -773,24 +860,26 @@ static int pid_file_path(char* buf, size_t n, const char* pkg) {
 
 /* one inference: read float32 raw -> graphExecute (timed) -> write float32 raw.
  * returns 0 ok; 1 io; 2 input shape/dtype; 3 graphExecute; 4 output write */
-static int run_one(session_t* s, const char* in_path, const char* out_path, double* ms_out) {
+static int run_one_ex(session_t* s, const char* in_path, const char* out_path, double* ms_out,
+                      double* io_ms_out) {
+  uint64_t t_io0 = now_us();
   uint8_t* raw = NULL; size_t raw_size = 0;
   if (read_file(in_path, &raw, &raw_size) != 0) return 1;
   int rc = fill_input(s, raw, raw_size);
   free(raw);
   if (rc != 0) return 2;
-  QNN_INTERFACE_VER_TYPE api = g_qnn_if->QNN_INTERFACE_VER_NAME;
-  uint64_t t0 = now_us();
-  Qnn_ErrorHandle_t qrc = api.graphExecute(s->graph, s->inputs, s->num_in, s->outputs, s->num_out,
-                                           NULL, NULL);
-  uint64_t dt = now_us() - t0;
-  if (qrc != QNN_SUCCESS) {
-    LOGE("graphExecute failed 0x%llx", (unsigned long long)qrc);
-    return 3;
-  }
-  if (ms_out) *ms_out = (double)dt / 1000.0;
+  double io_ms = (double)(now_us() - t_io0) / 1000.0;
+  int erc = exec_graph(s, ms_out);
+  if (erc != 0) return erc;
+  uint64_t t_io1 = now_us();
   if (dump_output(s, out_path, 1) != 0) return 4;
+  io_ms += (double)(now_us() - t_io1) / 1000.0;
+  if (io_ms_out) *io_ms_out = io_ms;
   return 0;
+}
+
+static int run_one(session_t* s, const char* in_path, const char* out_path, double* ms_out) {
+  return run_one_ex(s, in_path, out_path, ms_out, NULL);
 }
 
 /* ---- static-frame detector: mean |prev-next| over the 128x256x6 RGB pair ---- */
@@ -858,11 +947,21 @@ typedef struct {
   double flow_ms;
   double sr_rtt_ms; /* last SR round trip incl. raw file IO */
   double flow_rtt_ms;
+  double sr_io_ms;   /* last SR read+write time (file or mmap path, excludes NPU) */
+  double flow_io_ms;
+  int sr_batch_total;
+  int flow_batch_total;
   double threshold; /* MAD threshold, 0 = off */
   char flow_file[64];
 } daemon_stats_t;
 
+/* one mmap per model; created on first sr_mem/flow_mem and reused afterwards */
+static mmap_cache_t g_sr_mm;
+static mmap_cache_t g_fl_mm;
+
 static void daemon_close_models(daemon_stats_t* st) {
+  mmap_release(&g_sr_mm);
+  mmap_release(&g_fl_mm);
   if (st->flow_ok) session_free(&st->fl);
   if (st->sr_ok) session_free(&st->sr);
   memset(&st->fl, 0, sizeof(st->fl));
@@ -924,6 +1023,329 @@ static int daemon_switch_profile(daemon_stats_t* st, const char* newp, const cha
   daemon_open_models(st, sr_name);
   return -1;
 }
+
+typedef struct {
+  daemon_stats_t* st;
+  const char* sr_name;
+  int* auto_mode;
+  int* idle_windows;
+  char* base_copy;
+  int rfd[2];
+  int nrfd;
+} dctx_t;
+
+/* execute one text command. resp is filled with the single-line answer. */
+static void handle_cmd(char* line, char* resp, size_t rn, dctx_t* ctx, int* quit) {
+  daemon_stats_t* st = ctx->st;
+  (void)rn;
+    if (strncmp(line, "stop", 4) == 0 && (line[4] == 0 || line[4] == '\n' || line[4] == ' ')) {
+      snprintf(resp, rn, "stopping\n");
+      *quit = 1;
+    } else if (strncmp(line, "stats", 5) == 0) {
+      snprintf(resp, rn,
+               "ok sr_loaded=%d flow_loaded=%d sr_ms=%.3f flow_ms=%.3f sr_count=%d flow_count=%d "
+               "sr_rtt_ms=%.3f flow_rtt_ms=%.3f flow_model=%s perf_profile=%s static_threshold=%.6f "
+               "static_skips=%d ext=%d auto=%d sr_io_ms=%.3f flow_io_ms=%.3f "
+               "sr_batch=%d flow_batch=%d\n",
+               st->sr_ok, st->flow_ok, st->sr_ms, st->flow_ms, st->sr_count, st->flow_count,
+               st->sr_rtt_ms, st->flow_rtt_ms, st->flow_file, g_perf_profile, st->threshold,
+               st->static_skips, g_ext != NULL, g_perf_auto, st->sr_io_ms, st->flow_io_ms,
+               st->sr_batch_total, st->flow_batch_total);
+    } else if (strncmp(line, "perf ", 5) == 0) {
+      char np[32] = {0};
+      if (sscanf(line + 5, "%31s", np) != 1) {
+        snprintf(resp, rn, "err bad_args\n");
+      } else {
+        if (!strcmp(np, "default")) snprintf(np, sizeof(np), "high_performance");
+        if (!profile_valid(np)) {
+          snprintf(resp, rn, "err bad_profile %s\n", np);
+        } else if (g_ext == NULL && ext_load() != 0) {
+          snprintf(resp, rn, "err no_ext\n");
+        } else if (daemon_switch_profile(st, np, ctx->sr_name) != 0) {
+          snprintf(resp, rn, "err perf_failed (rolled back to %s)\n", g_perf_profile);
+        } else {
+          (*ctx->auto_mode) = 0;
+          snprintf(ctx->base_copy, 32, "%s", g_perf_profile);
+          snprintf(resp, rn, "ok perf_profile=%s\n", g_perf_profile);
+        }
+      }
+    } else if (strncmp(line, "flowdiff ", 9) == 0) {
+      char in_path[512] = {0}, out_json[512] = {0};
+      if (sscanf(line + 9, "%511s %511s", in_path, out_json) == 2) {
+        uint8_t* raw = NULL; size_t rs = 0;
+        if (read_file(in_path, &raw, &rs) != 0) {
+          snprintf(resp, rn, "err io\n");
+        } else {
+          size_t pix = 0;
+          double mad = flow_mad_of(raw, rs, &pix);
+          free(raw);
+          int is_static = (st->threshold > 0 && mad < st->threshold) ? 1 : 0;
+          char js[256];
+          int jl = snprintf(js, sizeof(js),
+                            "{\"mad\": %.6f, \"pixels\": %zu, \"threshold\": %.6f, \"static\": %s}\n",
+                            mad, pix, st->threshold, is_static ? "true" : "false");
+          if (write_file(out_json, js, (size_t)jl) != 0) {
+            snprintf(resp, rn, "err io_json\n");
+          } else {
+            snprintf(resp, rn, "ok mad %.6f static %d\n", mad, is_static);
+          }
+        }
+      } else {
+        snprintf(resp, rn, "err bad_args\n");
+      }
+    } else if (strncmp(line, "sr ", 3) == 0) {
+      char in_path[512] = {0}, out_path[512] = {0};
+      if (sscanf(line + 3, "%511s %511s", in_path, out_path) == 2) {
+        double ms = 0.0, ioms = 0.0;
+        int rc = run_one_ex(&st->sr, in_path, out_path, &ms, &ioms);
+        if (rc == 0) {
+          st->sr_ms = ms; st->sr_io_ms = ioms; st->sr_count++;
+          snprintf(resp, rn, "ok %.3f\n", ms);
+        } else {
+          snprintf(resp, rn, "err sr_failed code=%d\n", rc);
+        }
+      } else {
+        snprintf(resp, rn, "err bad_args\n");
+      }
+    } else if (strncmp(line, "flow ", 5) == 0) {
+      if (!st->flow_ok) {
+        snprintf(resp, rn, "err no_flow_model\n");
+      } else {
+        char in_path[512] = {0}, out_path[512] = {0};
+        double th = st->threshold;
+        int nf = sscanf(line + 5, "%511s %511s %lf", in_path, out_path, &th);
+        if (nf >= 2) {
+          int is_static = 0;
+          double mad = -1.0;
+          if (th > 0) {
+            uint8_t* raw = NULL; size_t rs = 0;
+            if (read_file(in_path, &raw, &rs) == 0) {
+              mad = flow_mad_of(raw, rs, NULL);
+              free(raw);
+              if (mad < th) is_static = 1;
+            }
+          }
+          if (is_static) {
+            uint64_t t0 = now_us();
+            int wrc = write_zero_file(out_path, output_bytes(&st->fl, 1));
+            double rtt = (double)(now_us() - t0) / 1000.0;
+            if (wrc == 0) {
+              st->static_skips++; st->flow_ms = 0.0; st->flow_rtt_ms = rtt;
+              snprintf(resp, rn, "ok static %.6f\n", mad);
+            } else {
+              snprintf(resp, rn, "err flow_failed code=4\n");
+            }
+          } else {
+            double ms = 0.0, ioms = 0.0;
+            uint64_t t0 = now_us();
+            int rc = run_one_ex(&st->fl, in_path, out_path, &ms, &ioms);
+            if (rc == 0) {
+              st->flow_ms = ms; st->flow_io_ms = ioms; st->flow_count++;
+              st->flow_rtt_ms = (double)(now_us() - t0) / 1000.0;
+              snprintf(resp, rn, "ok %.3f\n", ms);
+            } else {
+              snprintf(resp, rn, "err flow_failed code=%d\n", rc);
+            }
+          }
+        } else {
+          snprintf(resp, rn, "err bad_args\n");
+        }
+      }
+    } else if (strncmp(line, "sr_batch ", 9) == 0 || strncmp(line, "flow_batch ", 11) == 0) {
+      int is_flow = (line[0] == 'f');
+      char* p = line + (is_flow ? 11 : 9);
+      int pairs = 0, fail = -1, rc = 0;
+      double npu = 0.0, io = 0.0;
+      uint64_t t0 = now_us();
+      session_t* ss = is_flow ? &st->fl : &st->sr;
+      if (is_flow && !st->flow_ok) {
+        snprintf(resp, rn, "err no_flow_model\n");
+      } else {
+      for (;;) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p || *p == '\n' || *p == '\r') break;
+        if (pairs >= 32) { rc = -5; fail = pairs; break; }
+        char in_path[512] = {0}, out_path[512] = {0};
+        int used = 0;
+        if (sscanf(p, "%511s %511s%n", in_path, out_path, &used) != 2) { rc = -6; fail = pairs; break; }
+        p += used;
+        double ms = 0.0, ioms = 0.0;
+        int r = run_one_ex(ss, in_path, out_path, &ms, &ioms);
+        if (r != 0) { rc = r; fail = pairs; break; }
+        npu += ms; io += ioms; pairs++;
+      }
+      if (rc == 0) {
+        if (is_flow) { st->flow_ms = pairs ? npu / pairs : 0.0; st->flow_io_ms = io / (pairs ? pairs : 1); st->flow_count += pairs; st->flow_batch_total += pairs; }
+        else { st->sr_ms = pairs ? npu / pairs : 0.0; st->sr_io_ms = io / (pairs ? pairs : 1); st->sr_count += pairs; st->sr_batch_total += pairs; }
+        snprintf(resp, rn, "ok %.3f n=%d npu=%.3f io=%.3f\n",
+                 (double)(now_us() - t0) / 1000.0, pairs, npu, io);
+      } else {
+        snprintf(resp, rn, "err %s_failed code=%d pair=%d\n", is_flow ? "flow" : "sr", rc, fail);
+      }
+      }
+    } else if (strncmp(line, "sr_mem ", 7) == 0 || strncmp(line, "flow_mem ", 9) == 0) {
+      int is_flow = (line[0] == 'f');
+      char pbuf[512] = {0};
+      if (sscanf(line + (is_flow ? 9 : 7), "%511s", pbuf) != 1) {
+        snprintf(resp, rn, "err bad_args\n");
+      } else if (is_flow && !st->flow_ok) {
+        snprintf(resp, rn, "err no_flow_model\n");
+      } else {
+        session_t* ss = is_flow ? &st->fl : &st->sr;
+        mmap_cache_t* mm = is_flow ? &g_fl_mm : &g_sr_mm;
+        size_t in_b = in_feed_bytes(ss), out_b = output_bytes(ss, 1), need = in_b + out_b;
+        void* a = NULL;
+        if (mmap_get(mm, pbuf, need, &a) != 0) {
+          snprintf(resp, rn, "err mmap_failed\n");
+        } else {
+          uint64_t t0 = now_us();
+          double ms = 0.0; size_t wl = 0;
+          /* the caller already filled bytes [0,in_b) of the mapping */
+          double io_in = 0.0;
+          int rc = infer_mem(ss, (const uint8_t*)a, in_b, (uint8_t*)a + in_b, out_b, 1, &ms, &wl);
+          double total = (double)(now_us() - t0) / 1000.0;
+          if (rc == 0) {
+            double ioms = io_in + (total - io_in - ms > 0 ? total - io_in - ms : 0.0);
+            if (is_flow) { st->flow_ms = ms; st->flow_io_ms = ioms; st->flow_count++; }
+            else { st->sr_ms = ms; st->sr_io_ms = ioms; st->sr_count++; }
+            snprintf(resp, rn, "ok %.3f io %.3f bytes %zu total %.3f\n", ms, ioms, wl, total);
+          } else {
+            snprintf(resp, rn, "err %s_failed code=%d\n", is_flow ? "flow" : "sr", rc);
+          }
+        }
+      }
+    } else if (strncmp(line, "sr_fd", 5) == 0 || strncmp(line, "flow_fd", 7) == 0) {
+      int is_flow = (line[0] == 'f');
+      if (is_flow && !st->flow_ok) {
+        snprintf(resp, rn, "err no_flow_model\n");
+      } else if (ctx->nrfd < 1) {
+        snprintf(resp, rn, "err no_fd\n");
+      } else {
+        session_t* ss = is_flow ? &st->fl : &st->sr;
+        int fd_in = ctx->rfd[0];
+        int fd_out = ctx->nrfd >= 2 ? ctx->rfd[1] : fd_in;
+        size_t in_b = in_feed_bytes(ss), out_b = output_bytes(ss, 1);
+        uint8_t* inb = (uint8_t*)malloc(in_b);
+        uint8_t* outb = (uint8_t*)malloc(out_b);
+        ssize_t got = inb ? pread(fd_in, inb, in_b, 0) : -1;
+        if (!inb || !outb || got < (ssize_t)in_b) {
+          snprintf(resp, rn, "err io_in got=%zd\n", got);
+        } else {
+          uint64_t t0 = now_us();
+          double ms = 0.0; size_t wl = 0;
+          int rc = infer_mem(ss, inb, in_b, outb, out_b, 1, &ms, &wl);
+          if (rc == 0 && pwrite(fd_out, outb, wl, (fd_out == fd_in && ctx->nrfd < 2) ? (off_t)in_b : 0) != (ssize_t)wl) rc = 4;
+          double total = (double)(now_us() - t0) / 1000.0;
+          if (rc == 0) {
+            double ioms = total > ms ? total - ms : 0.0;
+            if (is_flow) { st->flow_ms = ms; st->flow_io_ms = ioms; st->flow_count++; }
+            else { st->sr_ms = ms; st->sr_io_ms = ioms; st->sr_count++; }
+            snprintf(resp, rn, "ok %.3f io %.3f bytes %zu\n", ms, ioms, wl);
+          } else {
+            snprintf(resp, rn, "err %s_failed code=%d\n", is_flow ? "flow" : "sr", rc);
+          }
+        }
+        free(inb); free(outb);
+      }
+    } else {
+      snprintf(resp, rn, "err unknown_cmd\n");
+    }
+}
+
+/* Receive fds sent along with a command (SCM_RIGHTS). */
+static ssize_t recv_maybe_fds(int c, void* buf, size_t cap, int* rfd, int* nrfd) {
+  struct iovec iov;
+  iov.iov_base = buf;
+  iov.iov_len = cap;
+  char cbuf[CMSG_SPACE(sizeof(int) * 2)];
+  struct msghdr msg;
+  memset(&msg, 0, sizeof(msg));
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = cbuf;
+  msg.msg_controllen = sizeof(cbuf);
+  *nrfd = 0;
+  for (;;) {
+    ssize_t n = recvmsg(c, &msg, 0);
+    if (n < 0 && errno == EINTR) { msg.msg_controllen = sizeof(cbuf); continue; }
+    if (n <= 0) return n;
+    struct cmsghdr* cm;
+    for (cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+      if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+        size_t cnt = (cm->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        int* fds = (int*)CMSG_DATA(cm);
+        for (size_t k = 0; k < cnt && *nrfd < 2; k++) rfd[(*nrfd)++] = fds[k];
+      }
+    }
+    return n;
+  }
+}
+
+/* One connection may carry several commands (long-lived connection).
+ * A chunk without a trailing newline is treated as a complete command once no
+ * further bytes are pending, so both "cmd\n" and bare "cmd" clients work. */
+static int serve_connection(int c, dctx_t* ctx) {
+  /* sr_batch accepts up to 32 path pairs; 2400 was tight for long paths */
+  char buf[8192];
+  size_t len = 0;
+  int rfd[2] = {-1, -1};
+  int nrfd = 0;
+  for (;;) {
+    size_t nl = len;
+    for (size_t i = 0; i < len; i++) if (buf[i] == '\n') { nl = i; break; }
+    if (nl == len) {
+      struct pollfd pfd;
+      pfd.fd = c; pfd.events = POLLIN; pfd.revents = 0;
+      int have_more = (len > 0) ? (poll(&pfd, 1, 0) > 0) : 1;
+      if (len > 0 && !have_more) {
+        nl = len;                                  /* treat as a complete command */
+      } else {
+        if (len + 1 >= sizeof(buf)) { send(c, "err too_long\n", 14, 0); return 1; }
+        int got = 0;
+        ssize_t n = recv_maybe_fds(c, buf + len, sizeof(buf) - 1 - len, rfd + nrfd, &got);
+        nrfd += got;
+        if (n <= 0) {
+          if (n < 0 && errno == EINTR) continue;
+          if (len == 0) return 0;                  /* clean close */
+          nl = len;
+        } else {
+          len += (size_t)n;
+          continue;
+        }
+      }
+    }
+    buf[nl] = 0;
+    /* trim trailing CR */
+    size_t tl = nl;
+    while (tl > 0 && (buf[tl - 1] == '\r' || buf[tl - 1] == ' ')) buf[--tl] = 0;
+
+    if (tl == 3 && !strcmp(buf, "bye")) {
+      send(c, "bye\n", 4, 0);
+      for (int k = 0; k < nrfd; k++) if (rfd[k] >= 0) close(rfd[k]);
+      return 0;
+    }
+
+    char resp[1400] = "err\n";
+    int q = 0;
+    ctx->nrfd = nrfd;
+    ctx->rfd[0] = rfd[0];
+    ctx->rfd[1] = rfd[1];
+    handle_cmd(buf, resp, sizeof(resp), ctx, &q);
+    ssize_t sn = send(c, resp, strlen(resp), 0);
+    (void)sn;
+
+    for (int k = 0; k < nrfd; k++) if (rfd[k] >= 0) close(rfd[k]);
+    nrfd = 0; rfd[0] = rfd[1] = -1;
+
+    size_t consumed = (nl < len) ? nl + 1 : len;
+    if (consumed > len) consumed = len;
+    memmove(buf, buf + consumed, len - consumed);
+    len -= consumed;
+
+    if (q) return 1;                               /* 'stop' -> daemon shutdown */
+  }
+}
+
 
 static int cmd_start(const char* package) {
   mkdir(runtime_dir(), 0775);
@@ -1035,131 +1457,17 @@ static int cmd_start(const char* package) {
     }
     int c = accept(srv, NULL, NULL);
     if (c < 0) { if (errno == EINTR) continue; break; }
-    char line[1200] = {0};
-    ssize_t r = recv(c, line, sizeof(line) - 1, 0);
-    char resp[512] = "err\n";
-    int quit = 0;
-    if (r <= 0) {
-      snprintf(resp, sizeof(resp), "err empty\n");
-    } else if (strncmp(line, "stop", 4) == 0 && (line[4] == 0 || line[4] == '\n' || line[4] == ' ')) {
-      snprintf(resp, sizeof(resp), "stopping\n");
-      quit = 1;
-    } else if (strncmp(line, "stats", 5) == 0) {
-      snprintf(resp, sizeof(resp),
-               "ok sr_loaded=%d flow_loaded=%d sr_ms=%.3f flow_ms=%.3f sr_count=%d flow_count=%d "
-               "sr_rtt_ms=%.3f flow_rtt_ms=%.3f flow_model=%s perf_profile=%s static_threshold=%.6f "
-               "static_skips=%d ext=%d auto=%d\n",
-               st.sr_ok, st.flow_ok, st.sr_ms, st.flow_ms, st.sr_count, st.flow_count,
-               st.sr_rtt_ms, st.flow_rtt_ms, st.flow_file, g_perf_profile, st.threshold,
-               st.static_skips, g_ext != NULL, g_perf_auto);
-    } else if (strncmp(line, "perf ", 5) == 0) {
-      char np[32] = {0};
-      if (sscanf(line + 5, "%31s", np) != 1) {
-        snprintf(resp, sizeof(resp), "err bad_args\n");
-      } else {
-        if (!strcmp(np, "default")) snprintf(np, sizeof(np), "high_performance");
-        if (!profile_valid(np)) {
-          snprintf(resp, sizeof(resp), "err bad_profile %s\n", np);
-        } else if (g_ext == NULL && ext_load() != 0) {
-          snprintf(resp, sizeof(resp), "err no_ext\n");
-        } else if (daemon_switch_profile(&st, np, sr_name) != 0) {
-          snprintf(resp, sizeof(resp), "err perf_failed (rolled back to %s)\n", g_perf_profile);
-        } else {
-          auto_mode = 0;
-          snprintf(base_copy, sizeof(base_copy), "%s", g_perf_profile);
-          snprintf(resp, sizeof(resp), "ok perf_profile=%s\n", g_perf_profile);
-        }
-      }
-    } else if (strncmp(line, "flowdiff ", 9) == 0) {
-      char in_path[512] = {0}, out_json[512] = {0};
-      if (sscanf(line + 9, "%511s %511s", in_path, out_json) == 2) {
-        uint8_t* raw = NULL; size_t rs = 0;
-        if (read_file(in_path, &raw, &rs) != 0) {
-          snprintf(resp, sizeof(resp), "err io\n");
-        } else {
-          size_t pix = 0;
-          double mad = flow_mad_of(raw, rs, &pix);
-          free(raw);
-          int is_static = (st.threshold > 0 && mad < st.threshold) ? 1 : 0;
-          char js[256];
-          int jl = snprintf(js, sizeof(js),
-                            "{\"mad\": %.6f, \"pixels\": %zu, \"threshold\": %.6f, \"static\": %s}\n",
-                            mad, pix, st.threshold, is_static ? "true" : "false");
-          if (write_file(out_json, js, (size_t)jl) != 0) {
-            snprintf(resp, sizeof(resp), "err io_json\n");
-          } else {
-            snprintf(resp, sizeof(resp), "ok mad %.6f static %d\n", mad, is_static);
-          }
-        }
-      } else {
-        snprintf(resp, sizeof(resp), "err bad_args\n");
-      }
-    } else if (strncmp(line, "sr ", 3) == 0) {
-      char in_path[512] = {0}, out_path[512] = {0};
-      if (sscanf(line + 3, "%511s %511s", in_path, out_path) == 2) {
-        double ms = 0.0;
-        int rc = run_one(&st.sr, in_path, out_path, &ms);
-        if (rc == 0) {
-          st.sr_ms = ms; st.sr_count++;
-          snprintf(resp, sizeof(resp), "ok %.3f\n", ms);
-        } else {
-          snprintf(resp, sizeof(resp), "err sr_failed code=%d\n", rc);
-        }
-      } else {
-        snprintf(resp, sizeof(resp), "err bad_args\n");
-      }
-    } else if (strncmp(line, "flow ", 5) == 0) {
-      if (!st.flow_ok) {
-        snprintf(resp, sizeof(resp), "err no_flow_model\n");
-      } else {
-        char in_path[512] = {0}, out_path[512] = {0};
-        double th = st.threshold;
-        int nf = sscanf(line + 5, "%511s %511s %lf", in_path, out_path, &th);
-        if (nf >= 2) {
-          int is_static = 0;
-          double mad = -1.0;
-          if (th > 0) {
-            uint8_t* raw = NULL; size_t rs = 0;
-            if (read_file(in_path, &raw, &rs) == 0) {
-              mad = flow_mad_of(raw, rs, NULL);
-              free(raw);
-              if (mad < th) is_static = 1;
-            }
-          }
-          if (is_static) {
-            uint64_t t0 = now_us();
-            int wrc = write_zero_file(out_path, output_bytes(&st.fl, 1));
-            double rtt = (double)(now_us() - t0) / 1000.0;
-            if (wrc == 0) {
-              st.static_skips++; st.flow_ms = 0.0; st.flow_rtt_ms = rtt;
-              snprintf(resp, sizeof(resp), "ok static %.6f\n", mad);
-            } else {
-              snprintf(resp, sizeof(resp), "err flow_failed code=4\n");
-            }
-          } else {
-            double ms = 0.0;
-            uint64_t t0 = now_us();
-            int rc = run_one(&st.fl, in_path, out_path, &ms);
-            if (rc == 0) {
-              st.flow_ms = ms; st.flow_count++;
-              st.flow_rtt_ms = (double)(now_us() - t0) / 1000.0;
-              snprintf(resp, sizeof(resp), "ok %.3f\n", ms);
-            } else {
-              snprintf(resp, sizeof(resp), "err flow_failed code=%d\n", rc);
-            }
-          }
-        } else {
-          snprintf(resp, sizeof(resp), "err bad_args\n");
-        }
-      }
-    } else {
-      snprintf(resp, sizeof(resp), "err unknown_cmd\n");
-    }
-    ssize_t sn = send(c, resp, strlen(resp), 0);
-    (void)sn;
+    dctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.st = &st;
+    ctx.sr_name = sr_name;
+    ctx.auto_mode = &auto_mode;
+    ctx.idle_windows = &idle_windows;
+    ctx.base_copy = base_copy;
+    int quit = serve_connection(c, &ctx);
     close(c);
     if (quit) break;
-    /* any served request wakes the auto policy back to the base profile */
+    /* a served request wakes the auto policy back to the base profile */
     if (g_perf_auto && auto_mode != 0) {
       idle_windows = 0;
       if (daemon_switch_profile(&st, base_copy, sr_name) == 0) auto_mode = 0;

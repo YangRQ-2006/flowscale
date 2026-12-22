@@ -307,3 +307,263 @@ CLASSPATH=$B/cfss_capture.jar app_process /system/bin CfssCapture --out /data/lo
 ```
 
 注意：`screencap` 兜底走 `Runtime.exec("/system/bin/screencap")`，需要 root app_process（设备上已验证可用；普通 uid 会被 SELinux 拒绝，此时只能靠前两条路径）。
+
+---
+
+# 第五轮（v0.0.6 修订，按第四轮实测反馈）
+
+本轮只改**实现**，不动目录结构、不动 `backend.sh` 契约（`probe/start/stop/status` 与 socket 命令名）、不改
+`models/*.bin` 的 graph 名与 I/O 名，版本号仍为 `0.0.6`。
+
+## 0. 本轮改动清单
+
+| 文件 | 变更 | 目的 |
+|---|---|---|
+| `qnn_runner` | 新增 `sr_batch`/`flow_batch`、`sr_mem`/`flow_mem`、`sr_fd`/`flow_fd`；连接改为**长连接**；`stats` 增 IO 统计 | 打掉 90% 花在 open/read/write 上的时间 |
+| `cfss_offline` | 持久连接 + 共享内存输入、`--shm`、`--flow-scale`、`--detail`、`--warp-resid` 输出、无 `--ref` 时输出 `n/a`；warp 合并为单趟 | 每帧 IPC 从"3 次 connect"降到 1 条长连接；warp 提速 ~35% |
+| `cfss_gpu` | 行序**自动标定**、CPU oracle、`--cpu-ref`/`--selftest`/`--cpu-only`、输入尺寸自动识别 | 修第四轮 16.03 dB 的不一致 |
+| `cfss_capture.jar` | 新增 `--debug`：方法表、token 逐条尝试、异常 cause 链全打印 | 定位 A17 "0 candidates / no display token" |
+| `tools/gen_seq8` | 新增 8 帧平移序列 + HR 真值生成器 | 给时域增益一个可复现的测试集 |
+
+## 1. qnn_runner：IPC 快速路径（第四轮第 6 条，P0）
+
+设备实测 `graphExecute` SR 0.84–1.14 ms / Flow 0.34–0.39 ms，而 socket 往返 9–17 ms，
+瓶颈在"每条命令都要 open/read 输入 + open/write 输出"。三条新路径，逐层去掉文件系统：
+
+```
+# 1) 批处理：一条命令最多 32 对，复用同一连接（输入/输出都是已有 raw 文件）
+echo "sr_batch /data/local/tmp/a_in.raw /data/local/tmp/a_out.raw /data/local/tmp/b_in.raw /data/local/tmp/b_out.raw" | nc -U $SOCK
+#   -> ok <wall_ms> n=<pairs> npu=<sum_ms> io=<sum_ms>
+
+# 2) 共享内存：mmap 布局 [0,in_bytes) 输入 / [in_bytes,in_bytes+out_bytes) 输出
+#    文件先 dd 成对应大小并常驻（page cache 命中，不再每次 open）
+echo "sr_mem /data/local/tmp/cfss_shm/sr.bin" | nc -U $SOCK
+#   -> ok <ms> io <io_ms> bytes <n> total <ms>
+#   flow_mem /data/local/tmp/cfss_shm/flow.bin 同理
+
+# 3) fd 直传（SCM_RIGHTS，客户端已有打开的文件描述符时最快）
+#    C 侧见 pipeline/cfss_offline.c 的 sr_fd/flow_fd；只传 1 个 fd 时按同文件 in_b 偏移写
+```
+
+`stats` 现在多五个字段：
+
+```
+sr_io_ms=  flow_io_ms=  sr_batch_total=  flow_batch_total=
+```
+
+`sr_io_ms`/`flow_io_ms` 是**最近一次**推理本身的 IO（`fread`+`fwrite`/`mmap` 拷贝）耗时，
+不是 socket 时间——用它和 `sr_ms` 一起判断"慢在 NPU 还是慢在 IO"。若开了 `perf_profile`，
+注意实测差异只有 ~0.1 ms，属于噪声，**不要指望它加速**。
+
+验收（设备）：
+- `sr_batch` 15 个 tile 总耗时 ≤25 ms（NPU 部分应约 13–17 ms）
+- `sr_mem` 单次 ≤3 ms、`flow_mem` ≤1.5 ms
+- 对比：同一批 tile 用老的 `sr`（每对 open/read/write）应显著更慢
+
+## 2. cfss_offline：长连接 + 共享内存 + 时域细节回注
+
+### 2.1 持久连接
+
+第四轮每帧要发 3 条命令，每次 `connect()` + 关连接。现在整帧序列只 `connect()` 一次，
+每条命令按行收发（`bye` 关连接、`stop` 关 daemon）。`qnn_runner` 侧的 `serve_connection()`
+支持一个连接多条换行分隔命令，且兼容"最后一条没有换行"的客户端。
+
+### 2.2 `--shm`（共享内存输入，需 `qnn_runner` 侧 `sr_mem`/`flow_mem`）
+
+```sh
+# 先按 SR/Flow 的 in/out 字节数各建一个常驻文件（只建一次）
+SRB=$((256*256*3*4 + 512*512*3*4))     # 786432 + 3145728 = 3932160
+FLB=$((128*256*6*4 + 128*256*2*4))     # 786432 + 262144  = 1048576
+mkdir -p /data/local/tmp/cfss_shm
+dd if=/dev/zero of=/data/local/tmp/cfss_shm/cfss_offline_sr.bin   bs=1 count=$SRB
+dd if=/dev/zero of=/data/local/tmp/cfss_shm/cfss_offline_flow.bin bs=1 count=$FLB
+
+cfss_offline --ipc $SOCK --dir /data/local/tmp/frames --shm \
+  --out /data/local/tmp/cfss_out --ref /data/local/tmp/ref/frame%d.raw
+```
+
+宿主机用 mock daemon 验证过：`--shm` 与文件模式跑同一 8 帧序列，最后两帧 `*.tsr_frame*.ppm`
+**md5 完全一致**（`19d3348b5e03463e4b2157eae44f579c`），说明两条路径语义等价。
+
+### 2.3 `--flow-scale sx,sy`（flow 单位不确定时的现场判定）
+
+flow 模型的输出网格是 128×256（LR 的 1/2 分辨率），而 flow 的数值单位有两种可能：
+"模型自身 grid 像素"（dx 单位 = 1 个 LR 像素）或"LR 帧像素"（dx 单位 = 2 个 LR 像素）。
+默认按前者（`sx=W/FW=1`、`sy=H/FH=2`，W/H 为 LR 半分辨率），现场用 `warp_resid` 判定：
+
+- `warp_resid` 是**warp 后历史帧与本帧 SR 的平均绝对差**，正确单位下应该接近噪声级；
+- 若单位错，残差会明显变大（宿主机实测：y 多除 2 → 0.0038 恶化到 0.0204，PSNR 掉 2–3 dB）。
+
+因此：`--flow-scale 1,1` 与默认值各跑一次，取 `warp_resid` 小的那个，写进配置即可。
+
+### 2.4 `--detail k`（默认 0.5）：修"递归融合越跑越糊"
+
+多帧递归融合每帧都会做一次 warp 双线性重采样，等于每帧都低通一次，累积下来时域增益会被抹平。
+现在的做法是融合后回注本帧 SR 的高频：
+
+```
+tsr = fused + k * (SR - blur5(SR))
+```
+
+宿主机 8 帧噪声平移序列（SR 换真双线性 2×，是最坏情况）实测：
+
+| `--detail` | `psnr_gain_ref_avg` |
+|---|---|
+| 0（旧行为） | −0.063 dB |
+| **0.5（默认）** | **+1.878 dB** |
+| 1.0 | −0.431 dB |
+
+也就是说：不开回注，时域几乎零增益；0.5 是当前最佳点；1.0 过锐开始掉点。
+**第四轮"时域增益测不出来"的一个根因就是这里**，另一个是当时没有 HR 真值。
+注意 `--detail > 0` 时 `warp_resid` 会随帧号缓慢变大（历史帧被锐化，与当前 SR 的差自然变大），
+这是预期的，不代表 warp 错。
+
+### 2.5 warp 提速
+
+`warp_history_hr` 原来对 RGB 和方差图各走一遍完整循环（flow 采样、坐标换算全做两次）。
+本轮合并成单趟 `warp_history_hr2()`，宿主机 `warp_ms_avg` 从 17.9 ms 降到 11.6 ms（−35%）。
+设备上原为 40–90 ms，预期同比例下降；剩余成本主要在每像素双线性 4 次采样 ×3 通道 + 方差 1 通道。
+
+### 2.6 无 `--ref` 时的 summary
+
+```
+psnr_gain_ref_avg=n/a (no --ref given)
+```
+不再打印容易误读的 0.000。
+
+## 3. 8 帧平移测试序列：`tools/gen_seq8`
+
+```sh
+# 设备上（或宿主机）：生成 8 帧 LR + 8 帧 HR 真值
+cd /data/local/tmp && /data/adb/modules/cfss_universal/backends/qcom_npu/tools/gen_seq8 seq8 8
+# 输出 lr_frame0..7.raw (256x256x3 float32) / hr_frame0..7.raw (512x512x3 float32)
+# 场景 = 渐变 + 圆环 + 棋盘 + 细纹理 + 斜边增强 + 静止 HUD 块；第 k 帧整体平移 (-2k,-2k) HR 像素
+#   （= 每帧 1 个 LR 像素的亚像素运动），LR 由 HR 2x2 box 平均，叠加确定性伪随机噪声 σ≈0.012
+#   GEN_NOISE=0 关噪声，GEN_NOISE=0.03 加大噪声
+```
+
+设备上跑：
+
+```sh
+SOCK=/data/local/tmp/cfss_qnn_state/com.miui.player/qnn_runner_com.miui.player.sock
+./cfss_offline --ipc $SOCK --dir /data/local/tmp/seq8 \
+  --out /data/local/tmp/seq_out --detail 0.5 \
+  --ref "$(ls /data/local/tmp/seq8/hr_frame*.raw | sort -V | tr '\n' ',' | sed 's/,$//')"
+```
+
+看 `summary:` 那一行的 `psnr_gain_ref_avg`。真 CNN 的 SR 比双线性锐利，增益通常**高于**宿主机
+mock 的 +1.878 dB；若明显低于 0，先查 `warp_resid`（flow 单位）再查 `--detail`。
+
+## 4. cfss_gpu：数值一致性问题（第四轮第 1 条）
+
+第四轮现象：同源输入下 `psnr=16.03 dB`，首像素 GPU `0.2173/0.1956/0.1738` vs CPU
+`0.1500/0.1350/0.1200`，三通道比值 1:0.9:0.8 完全一致 → 说明是坐标/采样约定问题，不是舍入。
+
+本轮把约定显式化，并让程序**自己测**：
+
+1. **行序自动标定**：启动时用 8×8 的 prev 图（行索引编码为亮度）+ flow=0 渲染一次回读，
+   若读出的行序与上传相反就自动翻行（`--flip-rows` / `--no-flip-rows` 可强制）。日志：
+   `orientation probe: readback row0=0.000 row7=1.000 -> TOP-DOWN (no flip)`
+2. **纹理 v 方向**：上传时按行序写入，采样用 texel 中心 `(i+0.5)/N`，`CLAMP_TO_EDGE`。
+3. **flow 纹理方向**：flow 与帧同向（v 向下为正），按 `W/FW`、`H/FH` 缩放；`max_flow` 截断。
+4. **`--prev/--next` 语义**：都是**低清帧**（256×128×3 f32，与 `o.flow_in.raw` 里切出来的
+   `low_prev/low_next` 一致），不是 `*.mid.raw`（256×256 全分辨率）。
+   尺寸按文件字节数自动识别，日志会打印 `frame size auto-detected: 256x128 (in_ch=3, ...)`。
+5. CPU oracle 改成与 shader 逐行镜像实现（同样的 uv、同样的截断、同样的 mix 顺序）。
+
+自检：
+
+```sh
+# 三个用例（不需要任何输入文件）
+./cfss_gpu --selftest
+#  1. row order (flow=0 copies prev)   PASS  row0=0.0000 row1=1.0000
+#  2. constant blend (0.2,0.8)->0.5    PASS  min=0.4998 max=0.4998
+#  3. GPU vs CPU oracle                PASS  psnr=65.2 dB (want >=45)
+
+# 验收主路径：同一对 prev/next/flow，GPU 帧 vs 内建 CPU oracle（同尺寸，不会串输入）
+./cfss_gpu --prev low_prev.raw --next low_next.raw --flow flow.raw --cpu-ref
+#  设备宿主机参考值：psnr=80.21 dB max_abs_diff=0.000176
+#  验收门槛：psnr>=45 dB、max_abs_diff<=0.01
+```
+
+> 注意 `--compare *.mid.raw` 的语义是"GPU 全分辨率输出 vs 外部 .mid.raw"，两边必须是
+> **同一对输入的同一分辨率产物**；若尺寸不符会明确提示改用 `--cpu-ref`。
+> 第四轮那种"拿 256×128 低清对去对 256×256 mid"的比法本身不成立。
+
+`--cpu-only` 不需要 EGL，可在任何机器上跑（交叉验证用）。
+
+## 5. cfss_capture.jar：`--debug`
+
+第四轮日志里 `SurfaceControl.screenshot candidates: 0` 和 `ScreenCapture: no display token`
+把真实原因吞掉了。现在：
+
+```sh
+CLASSPATH=/data/adb/modules/cfss_universal/backends/qcom_npu/cfss_capture.jar \
+  app_process /system/bin CfssCapture --out /data/local/tmp/cap --frames 1 --debug
+```
+
+`--debug` 会打印：
+- `SurfaceControl loaded, <N> declared methods`（类是否加载成功、方法表规模）
+- 所有名字含 `screenshot` 的方法签名与返回类型（`candidate? ...`）
+- 每个候选方法调用失败的 **cause 链**（`X <- Caused by: Y: msg`），不再只打印外层异常
+- `SurfaceControl.screenshot: 0 candidates (methods=N, class=...)` —— 明确区分
+  "类加载失败" 与 "方法被隐藏/改名"
+- `ScreenCapture` 的 token 逐条尝试：`getInternalDisplayToken` / `getDisplayToken(int)` /
+  `getDefaultDisplayToken` / `getPhysicalDisplayToken` / `getDisplayTokenByName` 以及
+  `DisplayControl.getDisplayToken(int)`，每条失败都打 cause；全失败才打
+  `no display token (all lookups failed)`
+
+**结论约定**：若 `--debug` 显示 `SurfaceControl` 类加载正常但 screenshot 系列全部
+`NoSuchMethodException` / `SecurityException`，且 token 全部拿不到，则在 A17 上
+hidden 截图路径不可用，**只剩 `screencap` 兜底**（root `app_process` exec `/system/bin/screencap`，
+1220×2656、约 9.7 MB/帧）。这种情况下请以 `--debug` 的实际输出为准，不再尝试无意义的
+`mirror`/`screenshot` 分支（自动模式下会先记录失败原因再退回 screencap）。
+
+## 6. 本轮宿主机验证结果（mock daemon，非设备）
+
+mock：`numpy` 实现的 `qnn_runner` 替身（支持 `sr`/`flow`/`sr_mem`/`flow_mem`/`sr_batch`/`flow_batch`/`stats`/`bye`，
+长连接、逐行解析；SR 为真双线性 2×，flow 为 SAD + 抛物线亚像素，输出模型自身 grid 单位）。
+
+| 项 | 结果 |
+|---|---|
+| file 模式 vs `--shm` 模式（8 帧） | `*_tsr_frame7.ppm` md5 相同 |
+| 8 帧噪声序列 `--detail 0.5` | `psnr_gain_ref_avg = +1.878 dB` |
+| 8 帧噪声序列 `--detail 0` | −0.063 dB |
+| 8 帧噪声序列 `--detail 1.0` | −0.431 dB |
+| `warp_resid`（正确 flow 单位） | 0.0039（numpy 理论最优 0.0038） |
+| `warp_ms_avg`（合并单趟后） | 11.6 ms（原 17.9 ms） |
+| `cfss_gpu --selftest` | 3/3 PASS（llvmpipe，PSNR 65.2 dB） |
+| `cfss_gpu --cpu-ref` | 80.21 dB / max_abs_diff 1.76e-4 |
+
+设备侧的数字需要你实测确认，尤其是：`sr_batch` 15 tile 总耗时、`sr_mem`/`flow_mem` 单次往返、
+`cfss_gpu --cpu-ref` 的 PSNR、以及真实 flow 模型的 `warp_resid`。
+
+## 7. 设备侧验收顺序（建议）
+
+```sh
+M=/data/adb/modules/cfss_universal/backends/qcom_npu
+SOCK=/data/local/tmp/cfss_qnn_state/com.miui.player/qnn_runner_com.miui.player.sock   # 按包名替换
+
+# 0) 先重同步 runtime（覆盖 qnn_runner 后必须删缓存目录）
+rm -rf /data/local/tmp/cfss_universal_qnn_runtime
+$M/backend.sh start com.miui.player        # 外层超时给 >=10s
+
+# 1) IPC 快速路径
+echo stats | nc -U $SOCK                   # 看 sr_io_ms/flow_io_ms
+#   sr_batch / sr_mem / flow_mem 见第 1 节
+
+# 2) GPU 数值
+cd /data/local/tmp && dd if=o.flow_in.raw of=low_prev.raw bs=4 count=98304 skip=0
+dd if=o.flow_in.raw of=low_next.raw bs=4 count=98304 skip=98304
+$M/cfss_gpu --selftest
+$M/cfss_gpu --prev low_prev.raw --next low_next.raw --flow o.flow.raw --cpu-ref
+
+# 3) 时域增益（8 帧）
+$M/tools/gen_seq8 seq8 8
+$M/cfss_offline --ipc $SOCK --dir /data/local/tmp/seq8 --out /data/local/tmp/seq_out \
+  --detail 0.5 --ref "$(ls /data/local/tmp/seq8/hr_frame*.raw | sort -V | tr '\n' ',' | sed 's/,$//')"
+
+# 4) 采集探针
+CLASSPATH=$M/cfss_capture.jar app_process /system/bin CfssCapture \
+  --out /data/local/tmp/cap --frames 1 --debug
+```

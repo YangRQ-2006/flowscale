@@ -15,6 +15,8 @@
  *   cfss_offline --ipc <sock> --prev a.raw --next b.raw --out prefix
  */
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <dirent.h>
 #include <math.h>
 #include <stdint.h>
@@ -131,24 +133,145 @@ static int write_ppm(const char* path, const float* img, int w, int h) {
   return 0;
 }
 
-static int send_cmd(const char* ipc, const char* cmd, char* resp, size_t resp_size) {
-  int c = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (c < 0) return -1;
+/* ---- persistent daemon client, with an optional shared-memory fast path ----
+ * file mode : write the raw file, send "sr <in> <out>", read the raw file back
+ * shm  mode : memcpy into a shared mapping, send "sr_mem <file>", memcpy out
+ * Either way the connection is opened once and reused for every call. */
+typedef struct {
+  const char* sock;
+  int fd;
+  int shm;
+  char dir[512];
+  void* sr_map; size_t sr_len;
+  void* fl_map; size_t fl_len;
+} ipc_t;
+
+
+static int ipc_open(ipc_t* c, const char* sock, int shm, const char* dir) {
+  memset(c, 0, sizeof(*c));
+  c->sock = sock;
+  c->shm = shm;
+  snprintf(c->dir, sizeof(c->dir), "%s", dir && *dir ? dir : "/data/local/tmp/cfss_shm");
+  c->fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (c->fd < 0) return -1;
   struct sockaddr_un addr;
   memset(&addr, 0, sizeof(addr));
   addr.sun_family = AF_UNIX;
-  if (strlen(ipc) >= sizeof(addr.sun_path)) { close(c); return -1; }
-  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", ipc);
-  if (connect(c, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
-    fprintf(stderr, "connect %s: %s\n", ipc, strerror(errno));
-    close(c);
-    return -1;
+  if (strlen(sock) >= sizeof(addr.sun_path)) { close(c->fd); c->fd = -1; return -1; }
+  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock);
+  if (connect(c->fd, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+    fprintf(stderr, "connect %s: %s\n", sock, strerror(errno));
+    close(c->fd); c->fd = -1; return -1;
   }
-  send(c, cmd, strlen(cmd), 0);
-  ssize_t r = recv(c, resp, resp_size - 1, 0);
-  close(c);
-  if (r <= 0) return -1;
-  resp[r] = 0;
+  if (shm) mkdir(c->dir, 0775);
+  return 0;
+}
+
+static void ipc_close(ipc_t* c) {
+  if (c->fd >= 0) {
+    send(c->fd, "bye\n", 4, 0);
+    char t[32];
+    recv(c->fd, t, sizeof(t), 0);
+    close(c->fd);
+    c->fd = -1;
+  }
+  if (c->sr_map) munmap(c->sr_map, c->sr_len);
+  if (c->fl_map) munmap(c->fl_map, c->fl_len);
+  c->sr_map = c->fl_map = NULL; c->sr_len = c->fl_len = 0;
+}
+
+/* send one command on the open connection and read exactly one line back */
+static int ipc_cmd(ipc_t* c, const char* cmd, char* resp, size_t resp_size) {
+  if (c->fd < 0) { fprintf(stderr, "ipc: not connected\n"); return -1; }
+  char line[1600];
+  int n = snprintf(line, sizeof(line), "%s\n", cmd);
+  if (send(c->fd, line, (size_t)n, 0) != n) { fprintf(stderr, "ipc: send failed\n"); return -1; }
+  size_t got = 0;
+  while (got + 1 < resp_size) {
+    ssize_t r = recv(c->fd, resp + got, resp_size - 1 - got, 0);
+    if (r <= 0) { if (errno == EINTR) continue; return -1; }
+    got += (size_t)r;
+    resp[got] = 0;
+    if (memchr(resp, '\n', got)) break;
+  }
+  return got ? 0 : -1;
+}
+
+static int shm_map(void** map, size_t* len, const char* path, size_t need) {
+  if (*map && *len >= need) return 0;
+  if (*map) { munmap(*map, *len); *map = NULL; *len = 0; }
+  int fd = open(path, O_RDWR | O_CREAT, 0666);
+  if (fd < 0) { fprintf(stderr, "shm open %s: %s\n", path, strerror(errno)); return -1; }
+  if (ftruncate(fd, (off_t)need) != 0) {
+    /* the daemon may own a larger mapping; only fail when the file is too small */
+    struct stat stt;
+    if (fstat(fd, &stt) != 0 || (size_t)stt.st_size < need) {
+      fprintf(stderr, "shm ftruncate %s: %s\n", path, strerror(errno)); close(fd); return -1;
+    }
+  }
+  void* a = mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  if (a == MAP_FAILED) { fprintf(stderr, "shm mmap %s: %s\n", path, strerror(errno)); return -1; }
+  *map = a; *len = need;
+  return 0;
+}
+
+/* SR: in = 256x256x3 floats, out = 512x512x3 floats */
+static int qnn_sr(ipc_t* c, const float* in, size_t in_f, float* out, size_t out_f,
+                  const char* in_path, const char* out_path, double* daemon_ms, char* resp, size_t rn) {
+  char cmd[1200];
+  if (c->shm) {
+    char shm[700];
+    snprintf(shm, sizeof(shm), "%s/cfss_offline_sr.bin", c->dir);
+    size_t need = (in_f + out_f) * sizeof(float);
+    if (shm_map(&c->sr_map, &c->sr_len, shm, need) != 0) return 1;
+    memcpy(c->sr_map, in, in_f * sizeof(float));
+    snprintf(cmd, sizeof(cmd), "sr_mem %s", shm);
+    if (ipc_cmd(c, cmd, resp, rn) != 0 || strncmp(resp, "ok", 2) != 0) return 1;
+    memcpy(out, (const uint8_t*)c->sr_map + in_f * sizeof(float), out_f * sizeof(float));
+  } else {
+    if (write_raw(in_path, in, in_f) != 0) return 1;
+    snprintf(cmd, sizeof(cmd), "sr %s %s", in_path, out_path);
+    if (ipc_cmd(c, cmd, resp, rn) != 0 || strncmp(resp, "ok", 2) != 0) return 1;
+    float* t = NULL;
+    if (read_raw(out_path, &t, out_f) != 0) return 1;
+    memcpy(out, t, out_f * sizeof(float));
+    free(t);
+  }
+  if (daemon_ms) {
+    double v = 0.0;
+    if (sscanf(resp + 2, "%lf", &v) == 1) *daemon_ms = v; else *daemon_ms = -1.0;
+  }
+  return 0;
+}
+
+/* Flow: in = 128x256x6 floats, out = 128x256x2 floats, optional static skip */
+static int qnn_flow(ipc_t* c, const float* in, size_t in_f, float* out, size_t out_f, double thresh,
+                    const char* in_path, const char* out_path, double* daemon_ms, char* resp, size_t rn) {
+  char cmd[1200];
+  if (c->shm) {
+    char shm[700];
+    snprintf(shm, sizeof(shm), "%s/cfss_offline_flow.bin", c->dir);
+    size_t need = (in_f + out_f) * sizeof(float);
+    if (shm_map(&c->fl_map, &c->fl_len, shm, need) != 0) return 1;
+    memcpy(c->fl_map, in, in_f * sizeof(float));
+    snprintf(cmd, sizeof(cmd), "flow_mem %s", shm);
+    if (ipc_cmd(c, cmd, resp, rn) != 0 || strncmp(resp, "ok", 2) != 0) return 1;
+    memcpy(out, (const uint8_t*)c->fl_map + in_f * sizeof(float), out_f * sizeof(float));
+  } else {
+    if (write_raw(in_path, in, in_f) != 0) return 1;
+    if (thresh > 0.0) snprintf(cmd, sizeof(cmd), "flow %s %s %g", in_path, out_path, thresh);
+    else snprintf(cmd, sizeof(cmd), "flow %s %s", in_path, out_path);
+    if (ipc_cmd(c, cmd, resp, rn) != 0 || strncmp(resp, "ok", 2) != 0) return 1;
+    float* t = NULL;
+    if (read_raw(out_path, &t, out_f) != 0) return 1;
+    memcpy(out, t, out_f * sizeof(float));
+    free(t);
+  }
+  if (daemon_ms) {
+    double v = 0.0;
+    if (sscanf(resp + 2, "%lf", &v) == 1) *daemon_ms = v; else *daemon_ms = -1.0;
+  }
   return 0;
 }
 
@@ -188,7 +311,7 @@ static void synth_pair(float* prev, float* next, int w, int h, float shift_x, fl
 
 static double g_cfg_skip_threshold = 0.0;
 
-static int legacy_two_frame(const char* ipc, const char* prev_path, const char* next_path, const char* out_prefix, int W, int H, int synth) {
+static int legacy_two_frame(ipc_t* ipc, const char* prev_path, const char* next_path, const char* out_prefix, int W, int H, int synth) {
   if (W != 256 || H != 256) {
     fprintf(stderr, "only 256x256 input supported for now (sr model is 256x256)\n");
     return 2;
@@ -232,20 +355,19 @@ static int legacy_two_frame(const char* ipc, const char* prev_path, const char* 
   snprintf(mid_path, sizeof(mid_path), "%s.mid.raw", out_prefix);
   snprintf(sr_out_path, sizeof(sr_out_path), "%s.sr.raw", out_prefix);
   if (write_raw(flow_in_path, flow_in, (size_t)FW * FH * 6u) != 0) return 1;
-  free(flow_in);
 
   /* run flow on NPU via daemon */
-  char cmd[1024], resp[256], flow_resp[160];
+  char resp[256], flow_resp[256];
   double t_flow0 = now_ms();
-  snprintf(cmd, sizeof(cmd), "flow %s %s %g", flow_in_path, flow_out_path, g_cfg_skip_threshold);
-  if (g_cfg_skip_threshold <= 0.0) snprintf(cmd, sizeof(cmd), "flow %s %s", flow_in_path, flow_out_path);
-  if (send_cmd(ipc, cmd, resp, sizeof(resp)) != 0 || strncmp(resp, "ok", 2) != 0) {
-    fprintf(stderr, "flow request failed: %s\n", resp);
-    return 1;
+  {
+    float* fi = flow_in;                    /* still in memory here */
+    int rc = qnn_flow(ipc, fi, (size_t)FW * FH * 6u, flow_out, (size_t)FW * FH * 2u,
+                      g_cfg_skip_threshold, flow_in_path, flow_out_path, NULL, resp, sizeof(resp));
+    if (rc != 0) { fprintf(stderr, "flow request failed: %s\n", resp); return 1; }
   }
   double flow_rtt = now_ms() - t_flow0;
   snprintf(flow_resp, sizeof(flow_resp), "%s", resp);
-  if (read_raw(flow_out_path, &flow_out, (size_t)FW * FH * 2u) != 0) return 1;
+  free(flow_in);
 
   /* warp/blend intermediate frame on CPU */
   double t_warp0 = now_ms();
@@ -277,15 +399,14 @@ static int legacy_two_frame(const char* ipc, const char* prev_path, const char* 
 
   /* run SR x2 on the intermediate frame */
   double t_sr0 = now_ms();
-  snprintf(cmd, sizeof(cmd), "sr %s %s", mid_path, sr_out_path);
-  if (send_cmd(ipc, cmd, resp, sizeof(resp)) != 0 || strncmp(resp, "ok", 2) != 0) {
+  size_t sr_floats = (size_t)(W * 2) * (size_t)(H * 2) * 3u;
+  float* sr_out = (float*)malloc(sr_floats * sizeof(float));
+  if (!sr_out) return 1;
+  if (qnn_sr(ipc, mid, frame_floats, sr_out, sr_floats, mid_path, sr_out_path, NULL, resp, sizeof(resp)) != 0) {
     fprintf(stderr, "sr request failed: %s\n", resp);
     return 1;
   }
   double sr_rtt = now_ms() - t_sr0;
-  size_t sr_floats = (size_t)(W * 2) * (size_t)(H * 2) * 3u;
-  float* sr_out = NULL;
-  if (read_raw(sr_out_path, &sr_out, sr_floats) != 0) return 1;
 
   /* write viewable PPMs */
   char ppm_path[512];
@@ -380,32 +501,35 @@ static void box_blur(const float* src, float* dst, float* tmp, int w, int h, int
 /* Warp history (w2 x h2, `ch` channels) to the current frame's time with a
  * low-res backward flow (fw x fh, values in mid-res W x H pixels where
  * W = w2/2, H = h2/2). valid[i] = 0 when the source sample falls outside. */
-static void warp_history_hr(const float* src, int ch, int w2, int h2,
-                            const float* flow, int fw, int fh,
-                            float* dst, uint8_t* valid) {
+static float g_flow_sx = 0.0f, g_flow_sy = 0.0f;   /* 0 = derive from the frame size */
+
+/* One traversal for both the RGB history and its variance plane: the flow lookup
+ * and the coordinate math are shared, which roughly halves warp_ms on the device
+ * (the 1-channel pass used to redo all of it). */
+static void warp_history_hr2(const float* src3, const float* srcv, int w2, int h2,
+                             const float* flow, int fw, int fh,
+                             float* dst3, float* dstv, uint8_t* valid) {
   int W = w2 / 2, H = h2 / 2;
-  float sx_mid = (float)W / (float)fw, sy_mid = (float)H / (float)fh;
+  float sx_mid = g_flow_sx > 0.0f ? g_flow_sx : (float)W / (float)fw;
+  float sy_mid = g_flow_sy > 0.0f ? g_flow_sy : (float)H / (float)fh;
   for (int y = 0; y < h2; y++) {
     float my = ((float)y + 0.5f) * (float)H / (float)h2 - 0.5f;
+    float ly = (my + 0.5f) * (float)fh / (float)H - 0.5f;
+    int iy = (int)floorf(ly);
+    float ay = ly - (float)iy;
+    int iy0 = clampi(iy, 0, fh - 1), iy1 = clampi(iy + 1, 0, fh - 1);
     for (int x = 0; x < w2; x++) {
       float mx = ((float)x + 0.5f) * (float)W / (float)w2 - 0.5f;
       float lx = (mx + 0.5f) * (float)fw / (float)W - 0.5f;
-      float ly = (my + 0.5f) * (float)fh / (float)H - 0.5f;
-      int ix = (int)floorf(lx), iy = (int)floorf(ly);
-      float ax = lx - (float)ix, ay = ly - (float)iy;
+      int ix = (int)floorf(lx);
+      float ax = lx - (float)ix;
       int ix0 = clampi(ix, 0, fw - 1), ix1 = clampi(ix + 1, 0, fw - 1);
-      int iy0 = clampi(iy, 0, fh - 1), iy1 = clampi(iy + 1, 0, fh - 1);
-      float* q;
-      q = &((float*)flow)[((size_t)iy0 * fw + ix0) * 2];
-      float f00x = q[0], f00y = q[1];
-      q = &((float*)flow)[((size_t)iy0 * fw + ix1) * 2];
-      float f10x = q[0], f10y = q[1];
-      q = &((float*)flow)[((size_t)iy1 * fw + ix0) * 2];
-      float f01x = q[0], f01y = q[1];
-      q = &((float*)flow)[((size_t)iy1 * fw + ix1) * 2];
-      float f11x = q[0], f11y = q[1];
-      float dxl = (f00x * (1 - ax) + f10x * ax) * (1 - ay) + (f01x * (1 - ax) + f11x * ax) * ay;
-      float dyl = (f00y * (1 - ax) + f10y * ax) * (1 - ay) + (f01y * (1 - ax) + f11y * ax) * ay;
+      const float* q00 = flow + ((size_t)iy0 * fw + ix0) * 2;
+      const float* q10 = flow + ((size_t)iy0 * fw + ix1) * 2;
+      const float* q01 = flow + ((size_t)iy1 * fw + ix0) * 2;
+      const float* q11 = flow + ((size_t)iy1 * fw + ix1) * 2;
+      float dxl = (q00[0] * (1 - ax) + q10[0] * ax) * (1 - ay) + (q01[0] * (1 - ax) + q11[0] * ax) * ay;
+      float dyl = (q00[1] * (1 - ax) + q10[1] * ax) * (1 - ay) + (q01[1] * (1 - ax) + q11[1] * ax) * ay;
       float dx = dxl * sx_mid, dy = dyl * sy_mid;
       if (!isfinite(dx) || !isfinite(dy) || fabsf(dx) > 64.0f || fabsf(dy) > 64.0f) { dx = 0.0f; dy = 0.0f; }
       float smx = mx - dx, smy = my - dy;
@@ -414,14 +538,12 @@ static void warp_history_hr(const float* src, int ch, int w2, int h2,
       size_t i = (size_t)y * (size_t)w2 + (size_t)x;
       if (sx < 0.0f || sy < 0.0f || sx > (float)(w2 - 1) || sy > (float)(h2 - 1)) {
         valid[i] = 0;
-        for (int c = 0; c < ch; c++) dst[i * (size_t)ch + c] = 0.0f;
+        dst3[i * 3] = dst3[i * 3 + 1] = dst3[i * 3 + 2] = 0.0f;
+        dstv[i] = 0.0f;
       } else {
         valid[i] = 1;
-        if (ch == 3) {
-          sample_bilinear3(src, w2, h2, sx, sy, &dst[i * 3]);
-        } else {
-          dst[i] = sample_bilinear1(src, w2, h2, sx, sy);
-        }
+        sample_bilinear3(src3, w2, h2, sx, sy, &dst3[i * 3]);
+        dstv[i] = sample_bilinear1(srcv, w2, h2, sx, sy);
       }
     }
   }
@@ -479,11 +601,20 @@ static void usage(void) {
           "  cfss_offline --ipc <sock> --prev a.raw --next b.raw --out prefix\n"
           "  cfss_offline --ipc <sock> (--frames a.raw,b.raw,... | --dir frames_dir) --out prefix\n"
           "               [--ref f0_hr.raw,f1_hr.raw,...] [--skip-static <mad>] [--tau <v>] [--alpha-max <v>]\n"
+          "               [--shm [--shm-dir dir]] [--flow-scale sx,sy]\n"
+          "  --shm         use sr_mem/flow_mem shared memory instead of raw files\n"
+          "  --detail <k>  put back k x the SR high frequency after fusion (default 0.5)\n"
+          "  --flow-scale  flow units -> LR pixels multiplier (default: W/FW, H/FH = 1,2).\n"
+          "                Raise it if warp_resid stays large and psnr_tsr drops below psnr_sr.\n"
+          "  --ref         HR ground truth, float32 512x512x3 raw; one per frame (or a single last frame)\n"
+          "  --skip-static flow static-skip MAD threshold in 0..1 (0 disables the skip)\n"
           "  multi-frame outputs per frame N: <prefix>_sr_frameN.ppm, <prefix>_tsr_frameN.ppm\n");
 }
 
 int main(int argc, char** argv) {
   const char* ipc = NULL;
+  int use_shm = 0;
+  const char* shm_dir = "/data/local/tmp/cfss_shm";
   const char* prev_path = NULL;
   const char* next_path = NULL;
   const char* out_prefix = NULL;
@@ -492,7 +623,8 @@ int main(int argc, char** argv) {
   const char* ref_arg = NULL;
   int W = 256, H = 256;
   int synth = 0;
-  float tau = 0.06f, alpha_max = 0.75f;
+  char flow_scale[64] = {0};
+  float tau = 0.06f, alpha_max = 0.75f, detail = 0.5f;
 
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--ipc") && i + 1 < argc) ipc = argv[++i];
@@ -505,17 +637,31 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--w") && i + 1 < argc) W = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--h") && i + 1 < argc) H = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--synth")) synth = 1;
+    else if (!strcmp(argv[i], "--flow-scale") && i + 1 < argc) snprintf(flow_scale, sizeof(flow_scale), "%s", argv[++i]);
+    else if (!strcmp(argv[i], "--shm")) use_shm = 1;
+    else if (!strcmp(argv[i], "--shm-dir") && i + 1 < argc) shm_dir = argv[++i];
     else if (!strcmp(argv[i], "--skip-static") && i + 1 < argc) g_cfg_skip_threshold = atof(argv[++i]);
     else if (!strcmp(argv[i], "--tau") && i + 1 < argc) tau = (float)atof(argv[++i]);
     else if (!strcmp(argv[i], "--alpha-max") && i + 1 < argc) alpha_max = (float)atof(argv[++i]);
+    else if (!strcmp(argv[i], "--detail") && i + 1 < argc) detail = (float)atof(argv[++i]);
     else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(); return 0; }
   }
   if (!ipc || !out_prefix) { usage(); return 2; }
+  if (flow_scale[0]) {
+    float a = 0.0f, b = 0.0f;
+    if (sscanf(flow_scale, "%f,%f", &a, &b) == 2 && a > 0.0f && b > 0.0f) { g_flow_sx = a; g_flow_sy = b; }
+    else { fprintf(stderr, "--flow-scale expects \"sx,sy\" with both > 0\n"); return 2; }
+  }
+  ipc_t conn;
+  if (ipc_open(&conn, ipc, use_shm, shm_dir) != 0) return 1;
+  if (use_shm) printf("ipc: shared memory mode, dir=%s\n", shm_dir);
 
   /* legacy two-frame (插帧) modes keep their original behaviour */
   if (synth || prev_path || next_path) {
     if (!synth && (!prev_path || !next_path)) { usage(); return 2; }
-    return legacy_two_frame(ipc, prev_path, next_path, out_prefix, W, H, synth);
+    int rc = legacy_two_frame(&conn, prev_path, next_path, out_prefix, W, H, synth);
+    ipc_close(&conn);
+    return rc;
   }
   if (W != 256 || H != 256) {
     fprintf(stderr, "only 256x256 input supported (sr model is 256x256)\n");
@@ -561,8 +707,8 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
-  printf("frames=%d out=%s tau=%.4f alpha_max=%.2f skip_static=%.4f\n", nf, out_prefix, tau, alpha_max,
-         g_cfg_skip_threshold);
+  printf("frames=%d out=%s tau=%.4f alpha_max=%.2f detail=%.2f skip_static=%.4f\n", nf, out_prefix, tau,
+         alpha_max, detail, g_cfg_skip_threshold);
 
   float* cur_sr = (float*)malloc(hf * sizeof(float));
   float* tsr = (float*)malloc(hf * sizeof(float));
@@ -580,8 +726,11 @@ int main(int argc, char** argv) {
   float* low_prev = (float*)malloc((size_t)FW * FH * 3u * sizeof(float));
   float* low_next = (float*)malloc((size_t)FW * FH * 3u * sizeof(float));
   float* ref_bi = (float*)malloc(hf * sizeof(float));
+  float* pl1 = (float*)malloc(hp * sizeof(float));
+  float* pl2 = (float*)malloc(hp * sizeof(float));
+  float* pl3 = (float*)malloc(hp * sizeof(float));
   if (!cur_sr || !tsr || !prev_tsr || !warped || !wvar || !var_prev || !var_cur || !dmap || !dloc ||
-      !btmp || !valid || !flow || !flow_in || !low_prev || !low_next || !ref_bi) {
+      !btmp || !valid || !flow || !flow_in || !low_prev || !low_next || !ref_bi || !pl1 || !pl2 || !pl3) {
     fprintf(stderr, "out of memory\n");
     return 1;
   }
@@ -597,25 +746,18 @@ int main(int argc, char** argv) {
 
   for (int n = 0; n < nf; n++) {
     const float* cur = frames[n];
-    double flow_ms = 0.0, warp_ms = 0.0, sr_ms = 0.0, fuse_ms = 0.0;
+    double flow_ms = 0.0, warp_ms = 0.0, sr_ms = 0.0, fuse_ms = 0.0, warp_resid = 0.0;
     char resp[256] = {0};
 
     /* --- SR of current frame on NPU --- */
-    if (write_raw(sr_in_path, cur, ff) != 0) return 1;
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd), "sr %s %s", sr_in_path, sr_out_path);
     double t0 = now_ms();
-    if (send_cmd(ipc, cmd, resp, sizeof(resp)) != 0 || strncmp(resp, "ok", 2) != 0) {
+    double daemon_ms = 0.0;
+    if (qnn_sr(&conn, cur, ff, cur_sr, hf, sr_in_path, sr_out_path, &daemon_ms, resp, sizeof(resp)) != 0) {
       fprintf(stderr, "sr request failed: %s\n", resp);
       return 1;
     }
     double sr_rtt = now_ms() - t0;
-    double daemon_ms = 0.0;
-    if (sscanf(resp + 2, "%lf", &daemon_ms) == 1) sr_ms = daemon_ms; else sr_ms = sr_rtt;
-    float* sr_tmp = NULL;
-    if (read_raw(sr_out_path, &sr_tmp, hf) != 0) return 1;
-    memcpy(cur_sr, sr_tmp, hf * sizeof(float));
-    free(sr_tmp);
+    sr_ms = daemon_ms >= 0.0 ? daemon_ms : sr_rtt;
 
     if (n == 0) {
       memcpy(tsr, cur_sr, hf * sizeof(float));
@@ -630,27 +772,28 @@ int main(int argc, char** argv) {
           for (int c = 0; c < 3; c++) { flow_in[di + c] = low_prev[si + c]; flow_in[di + 3 + c] = low_next[si + c]; }
         }
       }
-      if (write_raw(flow_in_path, flow_in, (size_t)FW * FH * 6u) != 0) return 1;
-      if (g_cfg_skip_threshold > 0.0)
-        snprintf(cmd, sizeof(cmd), "flow %s %s %g", flow_in_path, flow_out_path, g_cfg_skip_threshold);
-      else
-        snprintf(cmd, sizeof(cmd), "flow %s %s", flow_in_path, flow_out_path);
       double tf = now_ms();
-      if (send_cmd(ipc, cmd, resp, sizeof(resp)) != 0 || strncmp(resp, "ok", 2) != 0) {
+      if (qnn_flow(&conn, flow_in, (size_t)FW * FH * 6u, flow, (size_t)FW * FH * 2u,
+                   g_cfg_skip_threshold, flow_in_path, flow_out_path, NULL, resp, sizeof(resp)) != 0) {
         fprintf(stderr, "flow request failed: %s\n", resp);
         return 1;
       }
       flow_ms = now_ms() - tf;
-      float* fl_tmp = NULL;
-      if (read_raw(flow_out_path, &fl_tmp, (size_t)FW * FH * 2u) != 0) return 1;
-      memcpy(flow, fl_tmp, (size_t)FW * FH * 2u * sizeof(float));
-      free(fl_tmp);
 
       /* --- warp previous TSR + its variance map to current time --- */
       double tw = now_ms();
-      warp_history_hr(prev_tsr, 3, W2, H2, flow, FW, FH, warped, valid);
-      warp_history_hr(var_prev, 1, W2, H2, flow, FW, FH, wvar, valid);
+      warp_history_hr2(prev_tsr, var_prev, W2, H2, flow, FW, FH, warped, wvar, valid);
       warp_ms = now_ms() - tw;
+
+      /* alignment check: how far the warped history is from this frame's SR */
+      double resid = 0.0;
+      size_t nres = 0;
+      for (size_t i = 0; i < hp; i++) {
+        if (!valid[i]) continue;
+        for (int c = 0; c < 3; c++) resid += fabs((double)cur_sr[i * 3 + c] - (double)warped[i * 3 + c]);
+        nres++;
+      }
+      warp_resid = nres ? resid / (double)(nres * 3u) : 0.0;
 
       /* --- confidence-gated fusion --- */
       double tfu = now_ms();
@@ -679,6 +822,19 @@ int main(int argc, char** argv) {
         }
         /* running variance: decayed warped variance + innovation energy */
         var_cur[i] = 0.85f * wvar[i] + (0.15f / 3.0f) * (float)se;
+      }
+      /* detail re-injection: recursive fusion low-passes the image a little on
+       * every frame, so put back the high frequency of this frame's SR.
+       * tsr += detail * (SR - blur5(SR)) */
+      if (detail > 0.0f) {
+        for (int c = 0; c < 3; c++) {
+          for (size_t i = 0; i < hp; i++) pl1[i] = cur_sr[i * 3 + c];
+          box_blur(pl1, pl2, pl3, W2, H2, 2);
+          for (size_t i = 0; i < hp; i++) {
+            float hfreq = pl1[i] - pl2[i];
+            tsr[i * 3 + c] = clampf(tsr[i * 3 + c] + detail * hfreq, 0.0f, 1.0f);
+          }
+        }
       }
       fuse_ms = now_ms() - tfu;
     }
@@ -713,8 +869,8 @@ int main(int argc, char** argv) {
     snprintf(pp, sizeof(pp), "%s_tsr_frame%d.ppm", out_prefix, n);
     write_ppm(pp, tsr, W2, H2);
 
-    printf("frame %d: flow_ms=%.2f warp_ms=%.2f sr_ms=%.2f fuse_ms=%.2f sr_rtt_ms=%.2f psnr_sr=%.3f psnr_tsr=%.3f (%s)\n",
-           n, flow_ms, warp_ms, sr_ms, fuse_ms, sr_rtt, psnr_sr, psnr_tsr, rk);
+    printf("frame %d: flow_ms=%.2f warp_ms=%.2f sr_ms=%.2f fuse_ms=%.2f sr_rtt_ms=%.2f psnr_sr=%.3f psnr_tsr=%.3f warp_resid=%.5f (%s)\n",
+           n, flow_ms, warp_ms, sr_ms, fuse_ms, sr_rtt, psnr_sr, psnr_tsr, warp_resid, rk);
     sum_flow += flow_ms; sum_warp += warp_ms; sum_sr += sr_ms; sum_fuse += fuse_ms;
 
     /* rotate buffers: current becomes previous */
@@ -726,15 +882,17 @@ int main(int argc, char** argv) {
          nf, sum_sr / nf, nf > 1 ? sum_flow / (nf - 1) : 0.0, nf > 1 ? sum_warp / (nf - 1) : 0.0,
          nf > 1 ? sum_fuse / (nf - 1) : 0.0);
   if (n_gain_ref) printf(" psnr_gain_ref_avg=%.3f dB", sum_gain_ref / n_gain_ref);
-  if (n_gain_bi) printf(" psnr_gain_vs_bilinear_avg=%.3f dB", sum_gain_bi / n_gain_bi);
+  else printf(" psnr_gain_ref_avg=n/a (no --ref given)");
+  if (n_gain_bi) printf(" psnr_gain_vs_bilinear(hint only)=%.3f dB", sum_gain_bi / n_gain_bi);
   printf("\noutputs: %s_sr_frame0..%d.ppm %s_tsr_frame0..%d.ppm\n", out_prefix, nf - 1, out_prefix, nf - 1);
 
-  unlink(flow_in_path); unlink(flow_out_path); unlink(sr_in_path); unlink(sr_out_path);
+  if (!use_shm) { unlink(flow_in_path); unlink(flow_out_path); unlink(sr_in_path); unlink(sr_out_path); }
+  ipc_close(&conn);
   for (int i = 0; i < nf; i++) free(frames[i]);
   free(frames);
   free(frames_dup); free(ref_dup);
   free(cur_sr); free(tsr); free(prev_tsr); free(warped); free(wvar); free(var_prev); free(var_cur);
   free(dmap); free(dloc); free(btmp); free(valid); free(flow); free(flow_in); free(low_prev); free(low_next);
-  free(ref_bi);
+  free(ref_bi); free(pl1); free(pl2); free(pl3);
   return 0;
 }
