@@ -152,7 +152,7 @@
   }
 
   function parseState(text) {
-    var st = { plugins: [], backends: [] };
+    var st = { plugins: [], backends: [], daemons: [] };
     var cur = null;
     var lines = String(text || '').split(/\r?\n/);
     for (var i = 0; i < lines.length; i++) {
@@ -161,6 +161,8 @@
       if (line === 'PLUGIN_END') { if (cur) st.plugins.push(cur); cur = null; continue; }
       if (line === 'BACKEND_BEGIN') { cur = {}; continue; }
       if (line === 'BACKEND_END') { if (cur) st.backends.push(cur); cur = null; continue; }
+      if (line === 'DAEMON_BEGIN') { cur = {}; continue; }
+      if (line === 'DAEMON_END') { if (cur) st.daemons.push(cur); cur = null; continue; }
       var idx = line.indexOf('=');
       if (idx < 0) continue;
       var k = line.slice(0, idx);
@@ -490,8 +492,18 @@
       switchHtml('module-power', '', powered, false) + '</div>';
     html += '<div class="row"><div class="row-main"><div class="row-title">后台服务</div><div class="row-sub">自动检测前台游戏/视频应用并应用/还原</div></div>' +
       '<span class="badge ' + (st.SERVICE_RUNNING === '1' ? 'ok' : 'warn') + '">' + (st.SERVICE_RUNNING === '1' ? '运行中' : '未运行') + '</span>' +
-      '<button type="button" class="btn secondary small" data-action="restart-service">重启</button></div>';
+      '<button type="button" class="btn secondary small" data-action="restart-service">重启服务</button></div>';
     html += '<div class="row"><div class="row-main"><div class="row-title">当前前台</div><div class="row-sub">' + esc(st.FOREGROUND || '未识别') + '</div></div></div>';
+    html += '</div>';
+
+    var isTemp = st.ROOT_MODE === 'temp';
+    html += '<div class="card">';
+    html += '<div class="row"><div class="row-main"><div class="row-title">系统重启</div>' +
+      '<div class="row-sub">' + (isTemp
+        ? '检测到临时 Root：将使用 KernelSU 软重启（ksud soft-reboot），保留 root 与内核模块'
+        : '检测到永久 Root：将执行普通系统重启，root 会保留') + '</div></div>' +
+      '<span class="badge ' + (isTemp ? 'warn' : '') + '">' + (isTemp ? '软重启' : '普通重启') + '</span>' +
+      '<button type="button" class="btn danger small" data-action="reboot-system">重启系统</button></div>';
     html += '</div>';
 
     html += '<div class="section-title">全局设置</div>';
@@ -530,6 +542,21 @@
       });
     }
     html += '<div class="btn-row"><button type="button" class="btn secondary" data-action="probe-npu">只读探测本机 NPU 能力</button></div>';
+    html += '</div>';
+
+    html += '<div class="section-title">NPU 引擎</div>';
+    html += '<div class="card">';
+    if (st.daemons && st.daemons.length) {
+      st.daemons.forEach(function (d) {
+        var alive = d.ALIVE === '1';
+        html += '<div class="row"><div class="row-main"><div class="row-title">' + esc(d.PACKAGE) + '</div>' +
+          '<div class="row-sub">qnn_runner pid ' + esc(d.PID || '?') + '</div></div>' +
+          '<span class="badge ' + (alive ? 'ok' : 'warn') + '">' + (alive ? '运行中' : '已停止') + '</span></div>';
+      });
+    } else {
+      html += '<div class="empty">当前没有运行中的 NPU 守护进程（打开已启用插帧/超分的应用后会自动启动）</div>';
+    }
+    html += '<div class="btn-row"><button type="button" class="btn secondary" data-action="bench-npu">离线跑分：Flow + warp + SR</button></div>';
     html += '</div>';
 
     html += '<div class="section-title">运行日志</div>';
@@ -675,6 +702,18 @@
 
     if (action === 'restart-service') {
       busyRun(function () { return post('restart-service', '服务已重启'); });
+    } else if (action === 'reboot-system') {
+      var isTemp = state && state.ROOT_MODE === 'temp';
+      var msg = isTemp
+        ? '确定重启系统？当前为临时 Root，将执行 KernelSU 软重启（保留 root）。'
+        : '确定重启系统？当前为永久 Root，将执行普通重启。';
+      if (!window.confirm(msg)) return;
+      busyRun(function () {
+        return api('reboot-system').then(function (r) {
+          if (!r.ok) { showSheet('重启失败', r.out || r.err || '未知错误'); return; }
+          showSheet('系统重启', isTemp ? 'KernelSU 软重启已排队（约 2 秒后执行）' : '系统重启已排队（约 2 秒后执行）');
+        });
+      });
     } else if (action === 'global-step') {
       var key = el.getAttribute('data-key');
       var delta = Number(el.getAttribute('data-delta'));
@@ -751,6 +790,16 @@
       busyRun(function () {
         return api('probe-npu').then(function (r) {
           showSheet('NPU 只读探测结果', r.out || r.err || '无输出');
+        });
+      });
+    } else if (action === 'bench-npu') {
+      busyRun(function () {
+        toast('正在运行 NPU 离线跑分…');
+        return api('bench').then(function (r) {
+          if (!r.ok) { showSheet('跑分失败', r.out || r.err || '未知错误'); return; }
+          var body = (r.out || '').replace(/^BENCH_BEGIN\n?/, '').replace(/\n?BENCH_END$/, '');
+          showSheet('NPU 离线跑分结果', body || '无输出');
+          reload();
         });
       });
     } else if (action === 'refresh-logs') {

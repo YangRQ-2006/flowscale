@@ -100,6 +100,57 @@ emit_backends() {
     done
 }
 
+emit_daemons() {
+    for _pf in /data/local/tmp/cfss_qnn_state/*/qnn_runner_*.pid; do
+        [ -f "$_pf" ] || continue
+        _pkg_dir=$(dirname "$_pf")
+        _pkg=$(basename "$_pkg_dir")
+        _pid=$(cat "$_pf" 2>/dev/null)
+        _alive=0
+        if [ -n "${_pid:-}" ] && [ -d "/proc/$_pid" ]; then _alive=1; fi
+        echo "DAEMON_BEGIN"
+        echo "PACKAGE=$_pkg"
+        echo "PID=${_pid:-0}"
+        echo "ALIVE=$_alive"
+        echo "DAEMON_END"
+    done
+}
+
+cmd_reboot_system() {
+    _rm=$(sh "$CFSS_MODULE_DIR/tools/reboot.sh" --dry-run 2>/dev/null | sed -n 's/^MODE=//p' | head -1)
+    if [ "$_rm" = "soft" ]; then
+        # 临时 root：延迟 2 秒走 KernelSU 软重启，保留内核模块与 root
+        setsid sh -c 'sleep 2; /data/adb/ksud soft-reboot' >/dev/null 2>&1 &
+        echo "OK=soft-scheduled"
+    else
+        setsid sh -c 'sleep 2; svc power reboot' >/dev/null 2>&1 &
+        echo "OK=hard-scheduled"
+    fi
+}
+
+cmd_bench() {
+    # 短时离线跑分：启动临时守护进程，跑一次 Flow + warp + SR，清理临时文件
+    cfss_ensure_dirs
+    _bin="$CFSS_MODULE_DIR/backends/qcom_npu/cfss_offline"
+    [ -x "$_bin" ] || fail "cfss_offline missing; build it on the cloud first"
+    sh "$CFSS_MODULE_DIR/backends/qcom_npu/backend.sh" probe com.cfss.bench >/dev/null 2>&1 || fail "NPU probe failed"
+    _pkg=com.cfss.bench
+    _rt=/data/local/tmp/cfss_qnn_state/$_pkg
+    rm -rf "$_rt" /data/local/tmp/cfss_b_out* 2>/dev/null
+    sh "$CFSS_MODULE_DIR/backends/qcom_npu/backend.sh" start "$_pkg" >/dev/null 2>&1 || fail "daemon start failed"
+    _sock="$_rt/qnn_runner_$_pkg.sock"
+    _i=0
+    while [ ! -S "$_sock" ] && [ "$_i" -lt 40 ]; do sleep 0.2; _i=$((_i+1)); done
+    [ -S "$_sock" ] || { sh "$CFSS_MODULE_DIR/backends/qcom_npu/backend.sh" stop "$_pkg" >/dev/null 2>&1; fail "socket not ready"; }
+    sleep 2
+    _out=$("$_bin" --ipc "$_sock" --synth --out /data/local/tmp/cfss_b_out 2>/dev/null)
+    sh "$CFSS_MODULE_DIR/backends/qcom_npu/backend.sh" stop "$_pkg" >/dev/null 2>&1
+    rm -rf "$_rt" /data/local/tmp/cfss_b_out* 2>/dev/null
+    echo "BENCH_BEGIN"
+    echo "$_out"
+    echo "BENCH_END"
+}
+
 cmd_state() {
     cfss_ensure_dirs
     cfss_load_config
@@ -124,8 +175,17 @@ cmd_state() {
     echo "POLL_INTERVAL=$POLL_INTERVAL"
     echo "FOREGROUND=$(cfss_fg_pkg)"
     if service_running; then echo "SERVICE_RUNNING=1"; else echo "SERVICE_RUNNING=0"; fi
+    _rm=$(sh "$CFSS_MODULE_DIR/tools/reboot.sh" --dry-run 2>/dev/null | sed -n 's/^MODE=//p' | head -1)
+    if [ "$_rm" = "soft" ]; then
+        echo "ROOT_MODE=temp"
+        echo "REBOOT_MODE=soft"
+    else
+        echo "ROOT_MODE=permanent"
+        echo "REBOOT_MODE=hard"
+    fi
     emit_plugins
     emit_backends
+    emit_daemons
 }
 
 cmd_set_global() {
@@ -334,6 +394,8 @@ case "$1" in
     collect) cmd_collect "$2" ;;
     logs) cmd_logs "$2" ;;
     probe-npu) cmd_probe_npu ;;
+    bench) cmd_bench ;;
+    reboot-system) cmd_reboot_system ;;
     restart-service) cmd_restart_service ;;
     *) fail "unknown command" ;;
 esac

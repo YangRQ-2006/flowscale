@@ -19,8 +19,10 @@ print_status() {
     echo "OS: $_os"
     echo "Device: $(getprop ro.product.model) | SoC: $(getprop ro.soc.model) | ABI: $(getprop ro.product.cpu.abi)"
     echo "Display: $(wm size 2>/dev/null | tail -1) density $(wm density 2>/dev/null | tail -1)"
+    _rm_mode=$(sh "$CFSS_MODULE_DIR/tools/reboot.sh" --dry-run 2>/dev/null | sed -n 's/^MODE=//p' | head -1)
+    if [ "$_rm_mode" = "soft" ]; then _root_hint="临时 root，重启请用 cfss.sh reboot（KernelSU soft-reboot）"; else _root_hint="永久 root，重启用 cfss.sh reboot（普通重启）"; fi
     if [ -d /data/adb/ksu ] || [ "$(cat /proc/self/attr/current 2>/dev/null | cut -d: -f3)" = "ksu" ]; then
-        echo "Root: KernelSU (uid=$(id -u))"
+        echo "Root: KernelSU (uid=$(id -u)) — $_root_hint"
     elif [ -d /data/adb/magisk ]; then
         echo "Root: Magisk (uid=$(id -u))"
     elif [ -d /data/adb/ap ]; then
@@ -114,6 +116,16 @@ case "$1" in
     logs)
         _n="${2:-50}"
         [ -f "$CFSS_LOG_DIR/core.log" ] && tail -n "$_n" "$CFSS_LOG_DIR/core.log" || echo "no log yet"
+        ;;
+    doctor)
+        sh "$CFSS_MODULE_DIR/tools/doctor.sh"
+        ;;
+    bench)
+        sh "$CFSS_MODULE_DIR/tools/webui_api.sh" bench
+        ;;
+    reboot)
+        shift
+        sh "$CFSS_MODULE_DIR/tools/reboot.sh" "$@"
         ;;
     help|-h|--help)
         print_status
