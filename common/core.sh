@@ -89,6 +89,7 @@ cfss_reset_plugin_vars() {
     FEATURE_FRAMEGEN=0
     BASELINE_DOWNSCALE="0.80"
     BASELINE_FPS="60"
+    ADAPTIVE_ENABLED="0"
     FRAME_GEN_MULTIPLIER="1"
     FRAME_GEN_TARGET_FPS="60"
     SUPER_RES_TIER="1080p"
@@ -117,7 +118,7 @@ cfss_valid_downscale() {
 }
 
 cfss_plugin_sig() {
-    echo "$PLUGIN_TYPE|$PLUGIN_ENABLED|$FEATURE_BASELINE|$FEATURE_SUPERRES|$FEATURE_FRAMEGEN|$BASELINE_DOWNSCALE|$BASELINE_FPS|$FRAME_GEN_MULTIPLIER|$FRAME_GEN_TARGET_FPS|$SUPER_RES_TIER|$TARGET_MODE|$RAY_TRACING_MODE|$VIDEO_FULLSCREEN_ONLY|$VIDEO_KEEP_UI|$ALLOW_ANTICHEAT_INJECTION"
+    echo "$PLUGIN_TYPE|$PLUGIN_ENABLED|$FEATURE_BASELINE|$FEATURE_SUPERRES|$FEATURE_FRAMEGEN|$BASELINE_DOWNSCALE|$BASELINE_FPS|$ADAPTIVE_ENABLED|$FRAME_GEN_MULTIPLIER|$FRAME_GEN_TARGET_FPS|$SUPER_RES_TIER|$TARGET_MODE|$RAY_TRACING_MODE|$VIDEO_FULLSCREEN_ONLY|$VIDEO_KEEP_UI|$ALLOW_ANTICHEAT_INJECTION"
 }
 
 cfss_write_context() {
@@ -129,6 +130,7 @@ cfss_write_context() {
         echo "CFSS_PLUGIN_DIR=$_pdir"
         echo "CFSS_RUNTIME_DIR=$_rt"
         echo "CFSS_PLUGIN_TYPE=$PLUGIN_TYPE"
+        echo "CFSS_ADAPTIVE=$ADAPTIVE_ENABLED"
         echo "CFSS_ENGINE=$ENGINE"
         echo "CFSS_FEATURE_BASELINE=$FEATURE_BASELINE"
         echo "CFSS_FEATURE_SUPERRES=$FEATURE_SUPERRES"
@@ -178,6 +180,63 @@ cfss_revert_baseline() {
     fi
 }
 
+cfss_thermal_read() {
+    _ts=$(dumpsys thermalservice 2>/dev/null)
+    THERMAL_STATUS=$(echo "$_ts" | sed -n 's/^Thermal Status: \([0-9]*\).*/\1/p' | head -1)
+    [ -n "$THERMAL_STATUS" ] || THERMAL_STATUS=0
+    SKIN_TEMP=$(echo "$_ts" | awk -F'mValue=' '/mName=skin/ {split($2,a,","); v=a[1]+0; if (v>m) m=v} END {if (m=="") print 0; else printf "%.1f", m}')
+    CPU_TEMP=$(echo "$_ts" | awk -F'mValue=' '/mName=CPU0/ {split($2,a,","); v=a[1]+0; if (v>m) m=v} END {if (m=="") print 0; else printf "%.1f", m}')
+    GPU_TEMP=$(echo "$_ts" | awk -F'mValue=' '/mName=GPU0/ {split($2,a,","); v=a[1]+0; if (v>m) m=v} END {if (m=="") print 0; else printf "%.1f", m}')
+    NPU_TEMP=$(echo "$_ts" | awk -F'mValue=' '/mName=nsp7/ {split($2,a,","); v=a[1]+0; if (v>m) m=v} END {if (m=="") print 0; else printf "%.1f", m}')
+    _bt=$(dumpsys battery 2>/dev/null | sed -n 's/^[ \t]*temperature: \([0-9]*\).*/\1/p' | head -1)
+    [ -n "$_bt" ] || _bt=0
+    BATTERY_TEMP=$((_bt / 10))
+}
+
+cfss_adaptive_level_file() {
+    echo "$CFSS_STATE_DIR/$1.adaptive_level"
+}
+
+# Update and persist the adaptive level for a package. Returns 0 and writes the file.
+cfss_adaptive_update() {
+    _pkg="$1"
+    cfss_thermal_read
+    _stored=0
+    _af=$(cfss_adaptive_level_file "$_pkg")
+    [ -f "$_af" ] && _stored=$(cat "$_af" 2>/dev/null)
+    case "$_stored" in 0|1|2) ;; *) _stored=0 ;; esac
+
+    _target=0
+    if awk -v s="$SKIN_TEMP" -v b="$BATTERY_TEMP" -v st="$THERMAL_STATUS" 'BEGIN { exit !((st >= 3) || (s >= 50) || (b >= 45)) }'; then
+        _target=2
+    elif awk -v s="$SKIN_TEMP" -v b="$BATTERY_TEMP" -v st="$THERMAL_STATUS" 'BEGIN { exit !((st >= 2) || (s >= 47) || (b >= 42)) }'; then
+        _target=1
+    fi
+    # 降温恢复渐进，每次轮询最多降一级，避免档位来回跳
+    if [ "$_target" -lt "$_stored" ]; then
+        _target=$((_stored - 1))
+    fi
+    if [ "$_target" != "$_stored" ]; then
+        echo "$_target" > "$_af"
+        cfss_log "adaptive level $_stored -> $_target for $_pkg (status=$THERMAL_STATUS skin=$SKIN_TEMP cpu=$CPU_TEMP gpu=$GPU_TEMP npu=$NPU_TEMP batt=$BATTERY_TEMP)"
+        return 0
+    fi
+    return 1
+}
+
+cfss_baseline_effective() {
+    _lvl="$1"
+    EFF_DOWNSCALE="$BASELINE_DOWNSCALE"
+    EFF_FPS="$BASELINE_FPS"
+    if [ "$_lvl" -ge 1 ] && [ "$EFF_DOWNSCALE" != "disable" ] && [ -n "$EFF_DOWNSCALE" ]; then
+        _v=$(awk -v d="$EFF_DOWNSCALE" -v l="$_lvl" 'BEGIN { v = d - 0.05 * l; if (v < 0.5) v = 0.5; if (v > 0.9) v = 0.9; printf "%.2f", v }')
+        EFF_DOWNSCALE=$(awk -v v="$_v" 'BEGIN { best=0.5; bd=9; for (i=0; i<=8; i++) { c = 0.5 + i*0.05; d = c - v; if (d < 0) d = -d; if (d < bd) { bd = d; best = c } } printf "%.2f", best }')
+    fi
+    if [ "$_lvl" -ge 2 ] && [ "$EFF_FPS" != "disable" ] && [ -n "$EFF_FPS" ]; then
+        if [ "$EFF_FPS" -gt 45 ] 2>/dev/null; then EFF_FPS=45; fi
+    fi
+}
+
 cfss_apply_baseline() {
     _pkg="$1"
 
@@ -198,7 +257,16 @@ cfss_apply_baseline() {
         return 0
     fi
 
-    _sig="$BASELINE_DOWNSCALE|$BASELINE_FPS"
+    _lvl=0
+    if [ "$ADAPTIVE_ENABLED" = "1" ] && [ "$PLUGIN_TYPE" = "game" ]; then
+        cfss_adaptive_update "$_pkg" >/dev/null 2>&1
+        _af=$(cfss_adaptive_level_file "$_pkg")
+        [ -f "$_af" ] && _lvl=$(cat "$_af" 2>/dev/null)
+        case "$_lvl" in 0|1|2) ;; *) _lvl=0 ;; esac
+    fi
+    cfss_baseline_effective "$_lvl"
+
+    _sig="$EFF_DOWNSCALE|$EFF_FPS|$_lvl"
     if [ -f "$CFSS_STATE_DIR/$_pkg.baseline_applied" ]; then
         _old_sig=""
         [ -f "$CFSS_STATE_DIR/$_pkg.baseline_sig" ] && _old_sig=$(cat "$CFSS_STATE_DIR/$_pkg.baseline_sig" 2>/dev/null)
@@ -216,20 +284,20 @@ cfss_apply_baseline() {
     fi
 
     _did=0
-    if cfss_valid_downscale "$BASELINE_DOWNSCALE"; then
-        if [ -n "$BASELINE_FPS" ] && [ "$BASELINE_FPS" != "disable" ]; then
-            _out=$(cmd game set --downscale "$BASELINE_DOWNSCALE" --fps "$BASELINE_FPS" "$_pkg" 2>&1)
+    if cfss_valid_downscale "$EFF_DOWNSCALE"; then
+        if [ -n "$EFF_FPS" ] && [ "$EFF_FPS" != "disable" ]; then
+            _out=$(cmd game set --downscale "$EFF_DOWNSCALE" --fps "$EFF_FPS" "$_pkg" 2>&1)
             _rc=$?
             cfss_log "cmd game set rc=$_rc: $_out"
             [ "$_rc" = "0" ] && _did=1
         else
-            _out=$(cmd game set --downscale "$BASELINE_DOWNSCALE" "$_pkg" 2>&1)
+            _out=$(cmd game set --downscale "$EFF_DOWNSCALE" "$_pkg" 2>&1)
             _rc=$?
             cfss_log "cmd game set rc=$_rc: $_out"
             [ "$_rc" = "0" ] && _did=1
         fi
-    elif [ -n "$BASELINE_FPS" ] && [ "$BASELINE_FPS" != "disable" ]; then
-        _out=$(cmd game set --fps "$BASELINE_FPS" "$_pkg" 2>&1)
+    elif [ -n "$EFF_FPS" ] && [ "$EFF_FPS" != "disable" ]; then
+        _out=$(cmd game set --fps "$EFF_FPS" "$_pkg" 2>&1)
         _rc=$?
         cfss_log "cmd game set rc=$_rc: $_out"
         [ "$_rc" = "0" ] && _did=1
@@ -239,7 +307,7 @@ cfss_apply_baseline() {
     if [ "$_did" = "1" ] && echo "$_cfg" | grep -q 'Modes:'; then
         touch "$CFSS_STATE_DIR/$_pkg.baseline_applied"
         echo "$_sig" > "$CFSS_STATE_DIR/$_pkg.baseline_sig"
-        cfss_log "baseline applied for $_pkg: downscale=$BASELINE_DOWNSCALE fps=$BASELINE_FPS"
+        cfss_log "baseline applied for $_pkg: downscale=$EFF_DOWNSCALE fps=$EFF_FPS adaptive_level=$_lvl"
     else
         cfss_log "baseline apply failed for $_pkg"
     fi
@@ -395,6 +463,16 @@ core_main() {
         return 0
     fi
 
+    _pidf="$CFSS_DATA/service.pid"
+    if [ -f "$_pidf" ]; then
+        _oldp=$(cat "$_pidf" 2>/dev/null)
+        if [ -n "$_oldp" ] && [ "$_oldp" != "$$" ] && [ -d "/proc/$_oldp" ] && grep -q 'cfss_universal' "/proc/$_oldp/cmdline" 2>/dev/null; then
+            cfss_log "service already running pid=$_oldp, exiting"
+            return 0
+        fi
+    fi
+    echo "$$" > "$_pidf"
+
     cfss_log "service started (module=$CFSS_MODULE_DIR)"
     cfss_cleanup_stale ""
     CURRENT_PKG=""
@@ -403,6 +481,7 @@ core_main() {
     _cleanup() {
         cfss_log "service stopping, restoring current package"
         [ -n "$CURRENT_PKG" ] && cfss_stop_package "$CURRENT_PKG"
+        [ -f "$CFSS_DATA/service.pid" ] && [ "$(cat "$CFSS_DATA/service.pid" 2>/dev/null)" = "$$" ] && rm -f "$CFSS_DATA/service.pid"
     }
     trap '_cleanup; exit 0' INT TERM HUP
 
@@ -450,6 +529,13 @@ core_main() {
                     cfss_log "plugin config changed for $CURRENT_PKG, re-applying"
                     cfss_apply_package "$CURRENT_PKG" "$_pdir"
                     LAST_SIG="$_sig"
+                elif [ "$PLUGIN_TYPE" = "game" ] && [ "$PLUGIN_ENABLED" = "1" ] && [ "$FEATURE_BASELINE" = "1" ] && [ "$ADAPTIVE_ENABLED" = "1" ] && [ "$ENABLE_BASELINE" = "1" ]; then
+                    # 温控自适应：每轮检查温度档位；档位变化时重设 GameManager 降采样/帧率
+                    cfss_adaptive_update "$CURRENT_PKG"
+                    if [ $? -eq 0 ]; then
+                        rm -f "$CFSS_STATE_DIR/$CURRENT_PKG.baseline_sig"
+                        cfss_apply_baseline "$CURRENT_PKG"
+                    fi
                 fi
             fi
         fi

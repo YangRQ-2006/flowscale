@@ -413,3 +413,18 @@ sh /data/adb/modules/cfss_universal/tools/cfss.sh videobox revert
 - Original file is backed up to `data/backup/videobox.json.orig` before first change; `revert` restores it.
 - WebUI video plugin page shows the whitelist status and an "Add" button; the Settings tab has a global toggle.
 - With `VIDEOBOX_PATCH=1`, applying a video plugin automatically adds the package to FRC/AIS/DVE lists and restarts videoservice.
+
+---
+
+## Thermal-adaptive DRS
+
+Game plugins default to `ADAPTIVE_ENABLED=1`. Each poll reads `dumpsys thermalservice` and battery temperature and adjusts the GameManager downscale/FPS baseline:
+
+- L0 (normal): plugin values (e.g. 0.80× / 60fps)
+- L1 (warm): skin ≥47°C or battery ≥42°C or thermal status ≥2 → downscale −0.05
+- L2 (hot): skin ≥50°C or battery ≥45°C or thermal status ≥3 → downscale −0.10 and FPS cap ≤45
+- Recovery steps down one level at a time to avoid flapping; reverts on leaving the app
+
+WebUI shows the toggle and current level on the game detail page, plus live temperatures and refresh rate on the Status tab.
+
+See [`docs/DLSS_ROADMAP.md`](docs/DLSS_ROADMAP.md) for the full DLSS-on-mobile capability analysis and roadmap.

@@ -435,6 +435,10 @@
         selectHtml('plugin-select', 'data-pkg="' + esc(pkg) + '" data-key="BASELINE_DOWNSCALE"', DOWN_OPTS, p.BASELINE_DOWNSCALE) + '</div>';
       html += '<div class="row"><div class="row-main"><div class="row-title">帧率上限</div><div class="row-sub">限制游戏渲染帧率</div></div>' +
         selectHtml('plugin-select', 'data-pkg="' + esc(pkg) + '" data-key="BASELINE_FPS"', FPS_OPTS, p.BASELINE_FPS) + '</div>';
+      var lv = Number(p.ADAPTIVE_LEVEL || 0);
+      var lvTxt = lv === 0 ? '当前：正常档（使用上方设置）' : (lv === 1 ? '当前：温控档 1（降采样 -0.05）' : '当前：温控档 2（降采样 -0.10，帧率≤45）');
+      html += '<div class="row"><div class="row-main"><div class="row-title">温控自适应</div><div class="row-sub">过热时自动降分辨率/帧率，降温后逐级恢复；' + esc(lvTxt) + '</div></div>' +
+        switchHtml('plugin-feature', 'data-pkg="' + esc(pkg) + '" data-key="ADAPTIVE_ENABLED"', p.ADAPTIVE_ENABLED === '1', false) + '</div>';
       html += '</div>';
     }
 
@@ -534,6 +538,17 @@
   /* ---------- status tab ---------- */
   function renderStatusTab(st) {
     var html = '';
+    var tStatus = Number(st.THERMAL_STATUS || 0);
+    var tLabel = ['正常', '轻微', '中等', '严重', '临界', '紧急'][tStatus] || ('状态 ' + tStatus);
+    var tClass = tStatus >= 3 ? 'danger' : (tStatus >= 1 ? 'warn' : 'ok');
+    html += '<div class="section-title">系统监控</div>';
+    html += '<div class="card">';
+    html += '<div class="row"><div class="row-main"><div class="row-title">温度</div>' +
+      '<div class="row-sub">皮肤 ' + esc(st.SKIN_TEMP || '?') + '°C · CPU ' + esc(st.CPU_TEMP || '?') + '°C · GPU ' + esc(st.GPU_TEMP || '?') + '°C · NPU ' + esc(st.NPU_TEMP || '?') + '°C · 电池 ' + esc(st.BATTERY_TEMP || '?') + '°C</div></div>' +
+      '<span class="badge ' + tClass + '">' + esc(tLabel) + '</span></div>';
+    html += '<div class="row"><div class="row-main"><div class="row-title">屏幕刷新率</div><div class="row-sub">当前 ' + esc(st.REFRESH_RATE || '?') + ' Hz</div></div></div>';
+    html += '</div>';
+
     html += '<div class="section-title">后端</div>';
     html += '<div class="card">';
     if (!st.backends || !st.backends.length) {

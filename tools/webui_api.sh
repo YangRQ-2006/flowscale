@@ -60,6 +60,9 @@ emit_plugins() {
         echo "FEATURE_FRAMEGEN=$FEATURE_FRAMEGEN"
         echo "BASELINE_DOWNSCALE=$BASELINE_DOWNSCALE"
         echo "BASELINE_FPS=$BASELINE_FPS"
+        echo "ADAPTIVE_ENABLED=$ADAPTIVE_ENABLED"
+        _alv=$(cat "$CFSS_STATE_DIR/$PACKAGE.adaptive_level" 2>/dev/null || echo 0)
+        echo "ADAPTIVE_LEVEL=${_alv:-0}"
         echo "FRAME_GEN_MULTIPLIER=$FRAME_GEN_MULTIPLIER"
         echo "FRAME_GEN_TARGET_FPS=$FRAME_GEN_TARGET_FPS"
         echo "SUPER_RES_TIER=$SUPER_RES_TIER"
@@ -207,6 +210,15 @@ cmd_state() {
         echo "ROOT_MODE=permanent"
         echo "REBOOT_MODE=hard"
     fi
+    cfss_thermal_read
+    echo "THERMAL_STATUS=$THERMAL_STATUS"
+    echo "SKIN_TEMP=$SKIN_TEMP"
+    echo "CPU_TEMP=$CPU_TEMP"
+    echo "GPU_TEMP=$GPU_TEMP"
+    echo "NPU_TEMP=$NPU_TEMP"
+    echo "BATTERY_TEMP=$BATTERY_TEMP"
+    _rr=$(dumpsys display 2>/dev/null | sed -n 's/.*renderFrameRate \([0-9.]*\).*/\1/p' | head -1)
+    echo "REFRESH_RATE=${_rr:-0}"
     emit_plugins
     emit_backends
     emit_daemons
@@ -275,7 +287,7 @@ cmd_set_plugin() {
     [ -f "$_file" ] || fail "plugin.conf missing"
 
     case "$_k" in
-        PLUGIN_ENABLED|FEATURE_BASELINE|FEATURE_SUPERRES|FEATURE_FRAMEGEN|VIDEO_FULLSCREEN_ONLY|VIDEO_KEEP_UI)
+        PLUGIN_ENABLED|FEATURE_BASELINE|FEATURE_SUPERRES|FEATURE_FRAMEGEN|ADAPTIVE_ENABLED|VIDEO_FULLSCREEN_ONLY|VIDEO_KEEP_UI)
             case "$_v" in 0|1) ;; *) fail "invalid $_k value" ;; esac
             ;;
         PLUGIN_TYPE)
@@ -392,17 +404,46 @@ cmd_probe_npu() {
 }
 
 cmd_restart_service() {
+    _svc="$CFSS_MODULE_DIR/service.sh"
+    # 1) 优先按 pid 文件精确结束
+    if [ -f "$CFSS_DATA/service.pid" ]; then
+        _old=$(cat "$CFSS_DATA/service.pid" 2>/dev/null)
+        if [ -n "${_old:-}" ] && [ -d "/proc/$_old" ]; then
+            kill "$_old" 2>/dev/null
+        fi
+    fi
+    # 2) 兜底：只匹配“正在运行 service.sh 本身”的进程，避免误杀包含该字符串的命令行
     for _p in /proc/[0-9]*; do
         _pid=${_p#/proc/}
         [ "$_pid" = "$$" ] && continue
+        [ "$_pid" = "$PPID" ] && continue
         [ -r "$_p/cmdline" ] || continue
-        _cmd=$(cat "$_p/cmdline" 2>/dev/null | tr '\0' ' ')
+        _cmd=$(tr '\0' ' ' < "$_p/cmdline" 2>/dev/null)
         case "$_cmd" in
-            *cfss_universal/service.sh*) kill "$_pid" 2>/dev/null ;;
+            "sh $_svc "|"busybox sh $_svc "|"/data/adb/ksu/bin/busybox sh $_svc "|"/data/adb/ksu/bin/busybox ash $_svc ")
+                kill "$_pid" 2>/dev/null
+                ;;
         esac
     done
-    sleep 1
-    setsid sh "$CFSS_MODULE_DIR/service.sh" >/dev/null 2>&1 &
+    _w=0
+    while [ $_w -lt 10 ]; do
+        _alive=0
+        for _p in /proc/[0-9]*; do
+            _pid=${_p#/proc/}
+            [ "$_pid" = "$$" ] && continue
+            [ "$_pid" = "$PPID" ] && continue
+            [ -r "$_p/cmdline" ] || continue
+            _cmd=$(tr '\0' ' ' < "$_p/cmdline" 2>/dev/null)
+            case "$_cmd" in
+                "sh $_svc "|"busybox sh $_svc "|"/data/adb/ksu/bin/busybox sh $_svc "|"/data/adb/ksu/bin/busybox ash $_svc ") _alive=1 ;;
+            esac
+        done
+        [ "$_alive" = "0" ] && break
+        sleep 0.3
+        _w=$((_w+1))
+    done
+    rm -f "$CFSS_DATA/service.pid" 2>/dev/null
+    setsid sh "$_svc" >/dev/null 2>&1 &
     sleep 1
     if service_running; then echo "OK=restarted"; else fail "service not running"; fi
 }
