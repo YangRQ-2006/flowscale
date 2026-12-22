@@ -2,7 +2,7 @@
 # CFSS Universal core library
 # 安全边界：只写 /data/adb/modules/cfss_universal/data 与模块自身目录；不触碰 /system /vendor /boot /props。
 
-CFSS_VERSION="0.0.4"
+CFSS_VERSION="0.0.5"
 CFSS_DATA="${CFSS_DATA:-/data/adb/modules/cfss_universal/data}"
 CFSS_LOG_DIR="$CFSS_DATA/log"
 CFSS_STATE_DIR="$CFSS_DATA/state"
@@ -223,6 +223,22 @@ cfss_adaptive_update() {
         return 0
     fi
     return 1
+}
+
+# 温度历史：每次轮询追加一行，最多保留 200 行；用于 WebUI 展示趋势
+cfss_thermal_history_add() {
+    _hf="$CFSS_DATA/thermal_history.log"
+    _line="$(date '+%s') $SKIN_TEMP $CPU_TEMP $GPU_TEMP $NPU_TEMP $BATTERY_TEMP $THERMAL_STATUS"
+    printf '%s\n' "$_line" >> "$_hf" 2>/dev/null
+    _n=$(wc -l < "$_hf" 2>/dev/null || echo 0)
+    if [ "${_n:-0}" -gt 200 ]; then
+        tail -n 120 "$_hf" > "$_hf.tmp" 2>/dev/null && mv "$_hf.tmp" "$_hf"
+    fi
+}
+
+cfss_thermal_history_get() {
+    _hf="$CFSS_DATA/thermal_history.log"
+    [ -f "$_hf" ] && tail -n 60 "$_hf" || true
 }
 
 cfss_baseline_effective() {
@@ -558,6 +574,8 @@ core_main() {
             continue
         fi
         cfss_load_config
+        cfss_thermal_read
+        cfss_thermal_history_add
         _fg=$(cfss_fg_pkg)
         if [ "$_fg" != "$CURRENT_PKG" ]; then
             if [ -n "$CURRENT_PKG" ]; then

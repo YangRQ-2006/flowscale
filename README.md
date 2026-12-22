@@ -7,7 +7,7 @@
 FlowScale 是一个面向已 root Android 设备的多 OS、插件化图形增强模块。核心理念很简单：把光流估计和轻量神经超分交给手机 **Hexagon NPU**，同时把系统集成做得安全、可回滚、可按应用扩展。
 
 <p>
-  <img alt="Version" src="https://img.shields.io/badge/version-0.0.4-blue.svg">
+  <img alt="Version" src="https://img.shields.io/badge/version-0.0.5-blue.svg">
   <img alt="Platform" src="https://img.shields.io/badge/Android-10%2B-3DDC84.svg?logo=android&logoColor=white">
   <img alt="Root" src="https://img.shields.io/badge/root-KernelSU%20%7C%20Magisk-orange.svg">
   <img alt="NPU" src="https://img.shields.io/badge/NPU-Snapdragon%20HTP%20v81-8957e5.svg">
@@ -15,7 +15,7 @@ FlowScale 是一个面向已 root Android 设备的多 OS、插件化图形增�
 </p>
 
 > [!IMPORTANT]
-> **项目状态：早期开发（v0.0.4）。**
+> **项目状态：早期开发（v0.0.5）。**
 > QNN/HTP 推理后端和离线 `Flow -> warp/blend -> SR` 管线已在骁龙 8 Elite Gen 5 设备上验证通过；系统层采集/覆盖层回显管线**尚未接入**，因此目前不会改变屏幕上的视频或游戏画面。当前可用的功能是系统 GameManager 降采样基线。路线图见 [Roadmap](#roadmap)。
 
 ---
@@ -123,7 +123,7 @@ App / Game ──► SurfaceFlinger ──► 系统层镜像采集
 - 临时 KernelSU root，BL 锁定
 - HTP v81 运行库，v79 兼容模型
 
-### 实测性能（v0.0.4）
+### 实测性能（v0.0.5）
 
 | 阶段 | 结果 | 说明 |
 |---|---:|---|
@@ -426,3 +426,12 @@ WebUI 游戏详情页可开关“温控自适应”并查看当前档位；状�
 - **档位预设**：游戏详情页「应用档位预设」按 `TARGET_MODE` 写入 GameManager 基线：性能 `0.70×/45`、均衡 `0.80×/60`、画质 `0.90×/60`；命令行 `cfss.sh` 无直接预设命令时可用 `webui_api.sh preset <pkg> <mode>`。
 - **温控 L2 联动后端**：自适应到 L2 档（皮肤≥50°C / 电池≥45°C / thermal ≥3）时自动暂停 NPU/GPU 增强后端，只保留降采样；温度下降回到 L0/L1 后重新启动后端。
 - **功耗/频率监控**：状态页与 `webui_api.sh state` 输出 `BATTERY_POWER_MW`、`BATTERY_CURRENT_MA`、`BATTERY_CHARGING`、`GPU_FREQ_MHZ`、`GPU_BUSY`、`REFRESH_RATE` 及 `THERMAL_STATUS`/各温度。
+
+---
+
+## v0.0.5：温度趋势、一键低功耗、档位联动
+
+- **温度历史**：后台每次轮询记录 `timestamp skin cpu gpu npu batt thermal_status` 到 `data/thermal_history.log`（保留约 120–200 行）；状态页显示最近 10 次皮肤温度趋势条。
+- **一键低功耗**：设置页「一键低功耗」把除原神默认插件外的游戏插件切到性能预设（0.70×/45、TARGET_MODE=performance），并备份原配置；「恢复」还原备份。
+- **目标档位联动**：游戏插件详情页切换「目标档位」时，会同步把降采样/帧率写成对应预设（性能 0.70×/45、均衡 0.80×/60、画质 0.90×/60）。
+- **CLI**：`webui_api.sh history`、`webui_api.sh history-clear`、`webui_api.sh low-power on|off`。

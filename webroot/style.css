@@ -612,3 +612,6 @@ body { padding-bottom: calc(94px + env(safe-area-inset-bottom)); }
 .card-pad.seg-wrap { padding-top: 0; }
 .hero-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chip-soft { background: var(--accent-soft); color: var(--accent); }
+
+.spark-wrap { display: flex; align-items: flex-end; gap: 2px; height: 40px; flex: none; }
+.spark { display: inline-block; width: 4px; border-radius: 2px; background: var(--accent); opacity: 0.75; }

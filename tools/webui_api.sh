@@ -183,6 +183,52 @@ cmd_videobox_revert() {
     echo "$_out"
 }
 
+cmd_history() {
+    cfss_thermal_history_get
+}
+
+# 一键低功耗模式：所有游戏插件切成 performance 预设并开启温控自适应；保存当前配置以便恢复
+cmd_low_power() {
+    cfss_ensure_dirs
+    _mode="$1"
+    case "$_mode" in on|off) ;; *) fail "usage: low-power on|off" ;; esac
+    _bak="$CFSS_DATA/low_power_backup"
+    if [ "$_mode" = "on" ]; then
+        if [ ! -d "$_bak" ]; then
+            mkdir -p "$_bak" || fail "backup dir failed"
+            for _d in "$CFSS_PLUGIN_OVERRIDE"/* "$CFSS_MODULE_DIR"/plugins/*; do
+                [ -f "$_d/plugin.conf" ] || continue
+                _p=$(basename "$_d")
+                cp -f "$_d/plugin.conf" "$_bak/$_p.conf" 2>/dev/null
+            done
+        fi
+        for _d in "$CFSS_PLUGIN_OVERRIDE"/* "$CFSS_MODULE_DIR"/plugins/*; do
+            [ -f "$_d/plugin.conf" ] || continue
+            [ "$(basename "$_d")" = "com.miHoYo.Yuanshen" ] && continue
+            if [ "$(sed -n 's/^PLUGIN_TYPE=//p' "$_d/plugin.conf" | head -1)" = "video" ]; then
+                continue
+            fi
+            sed -i 's/^BASELINE_DOWNSCALE=.*/BASELINE_DOWNSCALE=0.70/; s/^BASELINE_FPS=.*/BASELINE_FPS=45/; s/^TARGET_MODE=.*/TARGET_MODE="performance"/' "$_d/plugin.conf" 2>/dev/null
+        done
+        echo "OK=low-power-on"
+    else
+        if [ -d "$_bak" ]; then
+            for _d in "$CFSS_PLUGIN_OVERRIDE"/* "$CFSS_MODULE_DIR"/plugins/*; do
+                [ -f "$_d/plugin.conf" ] || continue
+                _p=$(basename "$_d")
+                [ -f "$_bak/$_p.conf" ] && cp -f "$_bak/$_p.conf" "$_d/plugin.conf" 2>/dev/null
+            done
+            rm -rf "$_bak"
+        fi
+        echo "OK=low-power-off"
+    fi
+}
+
+cmd_history_clear() {
+    rm -f "$CFSS_DATA/thermal_history.log" 2>/dev/null
+    echo "OK=history-cleared"
+}
+
 cmd_bench() {
     # 短时离线跑分：启动临时守护进程，跑一次 Flow + warp + SR，清理临时文件
     cfss_ensure_dirs
@@ -271,6 +317,9 @@ cmd_state() {
     emit_plugins
     emit_backends
     emit_daemons
+    echo "HISTORY_BEGIN"
+    cfss_thermal_history_get | tail -n 40
+    echo "HISTORY_END"
 }
 
 cmd_set_global() {
@@ -506,6 +555,9 @@ case "$1" in
     probe-npu) cmd_probe_npu ;;
     bench) cmd_bench ;;
     preset) cmd_preset "$2" "$3" ;;
+    low-power) cmd_low_power "$2" ;;
+    history) cmd_history ;;
+    history-clear) cmd_history_clear ;;
     videobox-apply) cmd_videobox_apply "$2" ;;
     videobox-revert) cmd_videobox_revert ;;
     reboot-system) cmd_reboot_system ;;

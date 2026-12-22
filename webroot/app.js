@@ -32,6 +32,8 @@
     { v: 'balanced', t: '均衡' },
     { v: 'quality', t: '画质' }
   ];
+  var MODE_DEFAULT_DOWN = { performance: '0.70', balanced: '0.80', quality: '0.90' };
+  var MODE_DEFAULT_FPS = { performance: '45', balanced: '60', quality: '60' };
   var RT_OPTS = [
     { v: 'off', t: '关闭' },
     { v: 'screen_space', t: '屏幕空间近似' }
@@ -152,11 +154,19 @@
   }
 
   function parseState(text) {
-    var st = { plugins: [], backends: [], daemons: [] };
+    var st = { plugins: [], backends: [], daemons: [], thermalHistory: [] };
     var cur = null;
+    var inHistory = false;
     var lines = String(text || '').split(/\r?\n/);
     for (var i = 0; i < lines.length; i++) {
       var line = lines[i];
+      if (line === 'HISTORY_BEGIN') { inHistory = true; continue; }
+      if (line === 'HISTORY_END') { inHistory = false; continue; }
+      if (inHistory) {
+        var parts = line.trim().split(/\s+/);
+        if (parts.length >= 7) st.thermalHistory.push(parts);
+        continue;
+      }
       if (line === 'PLUGIN_BEGIN') { cur = {}; continue; }
       if (line === 'PLUGIN_END') { if (cur) st.plugins.push(cur); cur = null; continue; }
       if (line === 'BACKEND_BEGIN') { cur = {}; continue; }
@@ -386,7 +396,7 @@
       (inWl ? '' : '<button type="button" class="btn primary small" data-action="videobox-apply" data-pkg="' + esc(pkg) + '">加入</button>') + '</div>';
     html += '<div class="row"><div class="row-main"><div class="row-title">目标档位</div><div class="row-sub">后端读取的画质/性能偏好</div></div></div>';
     html += '<div class="card-pad" style="padding-top:0">' +
-      segHtml('plugin-seg', 'data-pkg="' + esc(pkg) + '" data-key="TARGET_MODE"', MODE_OPTS, p.TARGET_MODE) + '</div>';
+      segHtml('plugin-seg-mode', 'data-pkg="' + esc(pkg) + '" data-key="TARGET_MODE"', MODE_OPTS, p.TARGET_MODE) + '</div>';
     if (p.NOTES) {
       html += '<div class="plugin-note">' + esc(p.NOTES) + '</div>';
     }
@@ -467,7 +477,7 @@
     html += '<div class="card">';
     html += '<div class="row"><div class="row-main"><div class="row-title">目标档位</div><div class="row-sub">后端读取的画质/性能偏好</div></div></div>';
     html += '<div class="card-pad" style="padding-top:0">' +
-      segHtml('plugin-seg', 'data-pkg="' + esc(pkg) + '" data-key="TARGET_MODE"', MODE_OPTS, p.TARGET_MODE) + '</div>';
+      segHtml('plugin-seg-mode', 'data-pkg="' + esc(pkg) + '" data-key="TARGET_MODE"', MODE_OPTS, p.TARGET_MODE) + '</div>';
     html += '<div class="row"><div class="row-main"><div class="row-title">应用档位预设</div>' +
       '<div class="row-sub">按目标档位写入降采样/帧率：性能 0.70×/45 · 均衡 0.80×/60 · 画质 0.90×/60</div></div>' +
       '<button type="button" class="btn secondary small" data-action="apply-preset" data-pkg="' + esc(pkg) + '">应用预设</button></div>';
@@ -532,6 +542,9 @@
       switchHtml('global-toggle', 'data-key="VIDEOBOX_PATCH"', st.VIDEOBOX_PATCH === '1', false) + '</div>';
     html += '<div class="row"><div class="row-main"><div class="row-title">高刷增强（120Hz）</div><div class="row-sub">插件前台时临时切到 120Hz，退出/关闭时还原原设置</div></div>' +
       switchHtml('global-toggle', 'data-key="FORCE_HIGH_REFRESH"', st.FORCE_HIGH_REFRESH === '1', false) + '</div>';
+    html += '<div class="row"><div class="row-main"><div class="row-title">一键低功耗</div><div class="row-sub">把所有游戏插件切到性能预设（0.70×/45），可一键恢复原配置</div></div>' +
+      '<button type="button" class="btn secondary small" data-action="low-power-on">开启</button>' +
+      '<button type="button" class="btn secondary small" data-action="low-power-off" style="margin-left:6px">恢复</button></div>';
     html += '<div class="row"><div class="row-main"><div class="row-title">前台轮询间隔</div><div class="row-sub">1–30 秒</div></div>' +
       stepperHtml('global-step', 'data-key="POLL_INTERVAL"', st.POLL_INTERVAL, 1, 30, 's') + '</div>';
     html += '</div>';
@@ -552,6 +565,20 @@
       '<div class="row-sub">皮肤 ' + esc(st.SKIN_TEMP || '?') + '°C · CPU ' + esc(st.CPU_TEMP || '?') + '°C · GPU ' + esc(st.GPU_TEMP || '?') + '°C · NPU ' + esc(st.NPU_TEMP || '?') + '°C · 电池 ' + esc(st.BATTERY_TEMP || '?') + '°C</div></div>' +
       '<span class="badge ' + tClass + '">' + esc(tLabel) + '</span></div>';
     html += '<div class="row"><div class="row-main"><div class="row-title">屏幕刷新率</div><div class="row-sub">当前 ' + esc(st.REFRESH_RATE || '?') + ' Hz' + (st.FORCE_HIGH_REFRESH === '1' ? ' · 高刷增强已开启' : '') + '</div></div></div>';
+    var hist = st.thermalHistory || [];
+    if (hist.length >= 2) {
+      // 简单趋势：最近 10 个点的皮肤温度
+      var recent = hist.slice(-10);
+      var vals = recent.map(function (h) { return Number(h[1]); });
+      var minV = Math.min.apply(null, vals), maxV = Math.max.apply(null, vals);
+      var bars = vals.map(function (v) {
+        var pct = maxV > minV ? Math.round((v - minV) / (maxV - minV) * 100) : 50;
+        return '<span class="spark" style="height:' + (10 + pct * 0.5) + 'px"></span>';
+      }).join('');
+      html += '<div class="row"><div class="row-main"><div class="row-title">皮肤温度趋势</div>' +
+        '<div class="row-sub">最近 ' + vals.length + ' 次采样：' + esc(minV.toFixed(1)) + ' ~ ' + esc(maxV.toFixed(1)) + ' °C</div></div>' +
+        '<div class="spark-wrap">' + bars + '</div></div>';
+    }
     html += '<div class="row"><div class="row-main"><div class="row-title">功耗 / GPU</div>' +
       '<div class="row-sub">电池 ' + esc(st.BATTERY_POWER_MW || '?') + ' mW（' + esc(st.BATTERY_CURRENT_MA || '?') + ' mA' + (st.BATTERY_CHARGING === '1' ? '，充电中' : '') + '） · GPU ' + esc(st.GPU_FREQ_MHZ || '?') + ' MHz · 占用 ' + esc(st.GPU_BUSY || '?') + '%</div></div></div>';
     html += '</div>';
@@ -764,6 +791,25 @@
       var cv = Number(plugin[pk]) || lo;
       var nv = Math.min(hi, Math.max(lo, cv + d));
       if (nv !== cv) busyRun(function () { return setPlugin(pkg, pk, String(nv)); });
+    } else if (action === 'plugin-seg-mode') {
+      // 目标档位：同步写入对应降采样/帧率（游戏插件）
+      var k = el.getAttribute('data-key');
+      var v = el.getAttribute('data-val');
+      busyRun(function () {
+        var plugin = findPlugin(pkg) || {};
+        var chain = api('set-plugin ' + shq(pkg) + ' ' + k + ' ' + shq(v));
+        if (plugin.PLUGIN_TYPE !== 'video' && MODE_DEFAULT_DOWN[v] && MODE_DEFAULT_FPS[v]) {
+          chain = chain.then(function () {
+            return api('set-plugin ' + shq(pkg) + ' BASELINE_DOWNSCALE ' + shq(MODE_DEFAULT_DOWN[v]));
+          }).then(function () {
+            return api('set-plugin ' + shq(pkg) + ' BASELINE_FPS ' + shq(MODE_DEFAULT_FPS[v]));
+          });
+        }
+        return chain.then(function () {
+          toast('已切换 ' + ({ performance: '性能', balanced: '均衡', quality: '画质' }[v] || v) + ' 档位');
+          return reload();
+        });
+      });
     } else if (action === 'plugin-apply') {
       busyRun(function () { return post('apply ' + shq(pkg), '已应用 ' + pkg); });
     } else if (action === 'plugin-revert') {
@@ -782,6 +828,15 @@
       busyRun(function () {
         return api('collect ' + shq(pkg)).then(function (r) {
           showSheet('截图采集', r.out || r.err || '无输出');
+        });
+      });
+    } else if (action === 'low-power-on' || action === 'low-power-off') {
+      busyRun(function () {
+        var on = action === 'low-power-on';
+        return api('low-power ' + (on ? 'on' : 'off')).then(function (r) {
+          if (!r.ok) { showSheet('操作失败', r.out || r.err || '未知错误'); return; }
+          toast(on ? '已切到低功耗配置' : '已恢复原配置');
+          reload();
         });
       });
     } else if (action === 'apply-preset') {
