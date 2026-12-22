@@ -92,3 +92,38 @@ CPU 的 (0,0) 等于 prev(0,0) 原值（该点 flow≈0），GPU 却明显偏亮
 5. （如果方便）`sr_lite` 与 `warp_blend` shader 在 `--hud` 掩码下的对比测试输出。
 
 **不要改动的**：模块目录结构、`backend.sh` 契约（probe/start/stop/status + socket 命令名）、`models/*.bin` 的 graph 名与 I/O 名；版本保持 `0.0.6`。
+
+---
+
+## 6. 【新增·第五轮 P0】qnn_runner IPC 的 I/O 路径优化（最关键的实时化瓶颈）
+
+设备实测（第四轮产物，com.cfss.bench daemon，稳态）：
+
+```
+sr  : daemon graphExecute 0.84–1.14 ms  |  socket 往返 9–15 ms
+flow: daemon graphExecute 0.34–0.39 ms  |  socket 往返 10–17 ms
+```
+
+**90% 的时间花在 `read_file()` / `dump_output()` 的 open/read/write/close 与 tmpfs 拷贝上，不是 NPU。**
+现在每条 `sr <in> <out>` 都要：调用方写 0.39 MB → daemon 读 0.39 MB → 写 3.1 MB → 调用方读 3.1 MB。
+1080p 要 12–15 个 tile，现状就是 12×12 ms ≈ 144 ms/帧的纯 IPC 开销。
+
+请按以下顺序实现（前两项就能拿到大部分收益）：
+
+### 6.1 `sr_batch` / `flow_batch`（最容易，先做）
+- socket 命令格式：`sr_batch <in1> <out1> <in2> <out2> ...`（一条命令行，最多 32 对），逐对执行，回复
+  `ok <ms_total> n=<pairs>` 或 `err sr_failed code=<rc> pair=<i>`。
+- 一次 `accept` 里循环处理所有 pair，**复用同一个连接**（当前是每条命令一次 connect/close）。
+- 验收：15 个 256×256 tile 的 `sr_batch` 总耗时 ≤ 25 ms（当前 15×12≈180 ms）。
+
+### 6.2 共享内存 / fd 传递（其次）
+- 方案 A（最简）：`sr_mem <shm_file>` / `flow_mem <shm_file>`，`/data/local/tmp/cfss_shm/<pkg>_{sr,flow}.bin`，
+  双方 `mmap(MAP_SHARED)`；daemon 直接 `fill_input` 输入区（偏移 0），输出写到偏移 `in_bytes`，
+  不再 open/read/write 每个文件，只回 `ok <ms>`。
+- 方案 B：socket 上传 fd（`SCM_RIGHTS`），`sr_fd <in_fd> <out_fd>`。调用方与 daemon 同为 uid 0，可行。
+- 验收：单次 `sr_mem` 往返 ≤ 3 ms；`flow_mem` 往返 ≤ 1.5 ms。`stats` 里增加 `sr_io_ms` / `flow_io_ms`（读+写+回读耗时）用于回归对比。
+
+### 6.3 其它
+- `perf_profile` 实测对单帧延迟影响在噪声内（balanced/high_performance/power_saver/extreme_power_saver 下 SR 均 1.0–1.3 ms）。**不要期待它加速**，它的价值在长时间功耗；README 里请注明“实测 profile 差异 ~0.1ms，属噪声”。
+- 常驻进程的 EGL 初始化是 250–480 ms（cfss_gpu 每次运行都付），实时管线必须常驻进程、初始化一次。
+- 建议 socket 支持“长连接”：同一连接内多行命令/多行响应（`sr_batch` 已是雏形），避免每 tile 重新 connect。
