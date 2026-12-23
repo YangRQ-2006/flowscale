@@ -304,7 +304,7 @@ public class CfssRt {
     private static native int nativeInit(Object overlaySurface, int w, int h, int mode, int flip,
                                          String dumpPath, int dumpFrame, int importMode, int presentMode,
                                          int srMode, int srQuality, float srSharp, float srRingLo, float srRingHi,
-                                         float[] hudRects, int hudN);
+                                         float srDown, int swapInterval, float[] hudRects, int hudN);
     private static native int nativeAttach();
     private static native long nativeFrame(Object hardwareBuffer, long ptsNs, int idx);
     private static native int nativeGetFailCounts(int[] out);
@@ -373,7 +373,8 @@ public class CfssRt {
         double seconds = 10.0;
         int maxFrames = 0, w = 0, h = 0, vflip = 1, dumpFrame = -1, statsEvery = 60;  /* round 10: vflip default 1 */
         String srArg = "off", srQual = "low", hudJson = null, hudInline = null;
-        float srSharp = 0.35f, srLo = 1.35f, srHi = 2.35f;
+        float srSharp = 1.0f, srLo = 1.35f, srHi = 2.35f, srDown = -1f;
+        int swapInterval = 0;  /* round 13: don't block on vsync (was default 1 on window surfaces) */
         for (int i = 0; i < args.length; i++) {
             if (args[i].equals("--lib") && i + 1 < args.length) lib = args[++i];
             else if (args[i].equals("--out") && i + 1 < args.length) outDir = args[++i];
@@ -390,11 +391,19 @@ public class CfssRt {
             else if (args[i].equals("--h") && i + 1 < args.length) h = Integer.parseInt(args[++i]);
             else if (args[i].equals("--sr") && i + 1 < args.length) srArg = args[++i];
             else if (args[i].equals("--sr-quality") && i + 1 < args.length) srQual = args[++i];
+            else if (args[i].equals("--sr-down") && i + 1 < args.length) srDown = Float.parseFloat(args[++i]);
+            else if (args[i].equals("--swap-interval") && i + 1 < args.length) swapInterval = Integer.parseInt(args[++i]);
             else if (args[i].equals("--sr-sharp") && i + 1 < args.length) srSharp = Float.parseFloat(args[++i]);
             else if (args[i].equals("--sr-ring-lo") && i + 1 < args.length) srLo = Float.parseFloat(args[++i]);
             else if (args[i].equals("--sr-ring-hi") && i + 1 < args.length) srHi = Float.parseFloat(args[++i]);
             else if (args[i].equals("--hud-masks") && i + 1 < args.length) hudJson = args[++i];
             else if (args[i].equals("--hud") && i + 1 < args.length) hudInline = args[++i];
+        }
+        if (srDown <= 0f) {
+            /* default: follow the game plugin baseline downscale (env CFSS_BASELINE_DOWNSCALE, else 0.80) */
+            float d = 0.80f;
+            try { String e = System.getenv("CFSS_BASELINE_DOWNSCALE"); if (e != null && e.trim().length() > 0) d = Float.parseFloat(e.trim()); } catch (Throwable ignored) {}
+            srDown = d;
         }
         if (sStatsFile == null) {
             /* default: <module>/data/log/cfss_rt_stats.txt when the module log dir exists */
@@ -432,7 +441,8 @@ public class CfssRt {
         if (hudJson != null) loadHudJson(hudJson, hudRects, hudN, w, h);
         if (hudInline != null) parseHudInline(hudInline, hudRects, hudN, w, h);
         log("target " + w + "x" + h + " dpi=" + dpi + " overlay=" + overlay + " vflip=" + vflip
-                + " import=" + impArg + " present=" + presArg + " sr=" + srArg + "/" + srQual + " hud=" + hudN[0]
+                + " import=" + impArg + " present=" + presArg + " sr=" + srArg + "/" + srQual
+                + String.format(" sr_down=%.3f sr_sharp=%.2f swap_interval=%d", srDown, srSharp, swapInterval) + " hud=" + hudN[0]
                 + " seconds=" + seconds + " maxFrames=" + maxFrames + " statsFile=" + (sStatsFile == null ? "(none)" : sStatsFile));
 
         sReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
@@ -453,7 +463,7 @@ public class CfssRt {
         }
         String dumpPath = (dumpFrame >= 0) ? (outDir + "/rt_dump.ppm") : null;
         int rc = nativeInit(ovSurf, w, h, 0, vflip, dumpPath, dumpFrame, impMode, presMode,
-                srMode, srQuality, srSharp, srLo, srHi, hudRects, hudN[0]);
+                srMode, srQuality, srSharp, srLo, srHi, srDown, swapInterval, hudRects, hudN[0]);
         if (rc != 0) { log("nativeInit failed rc=" + rc); System.exit(2); }
 
         final ImageReader fReader = sReader;

@@ -935,3 +935,28 @@ M=/data/adb/modules/cfss_universal/backends/qcom_npu
 $M/cfss_rt --seconds 5 --overlay none --sr lite --dump-frame 30 --out /data/local/tmp/rt   # 默认 low：看 sr_pass_avg
 $M/cfss_rt --seconds 5 --overlay none --sr lite --sr-quality high --dump-frame 30 --out /data/local/tmp/rt  # 画质对照
 ```
+
+---
+
+## 第十三轮（r13）：sr 输入按真实降采样（`--sr-down` 0.80）+ 锐化默认 1.0 + overlay 性能（直绘窗口 + `eglSwapInterval(0)`）
+
+### 1. 让 sr_lite “看得见”（r12 用户反馈：0.5× 再放回 ≈ 只加轻锐化）
+- `--sr-down <factor>`：srDown 纹理尺寸 = `round(W*down) × round(H*down)`，默认 **0.80**（= 游戏插件 `BASELINE_DOWNSCALE`；未给 `--sr-down` 时读 env `CFSS_BASELINE_DOWNSCALE`，否则 0.80），钳到 0.25..1.0。blit 目标 `srDownFbo` 用该尺寸，`uSrcSize` 传 `(dw,dh)`；日志 `sr_lite pass ready: src 976x2125 (down=0.800) -> out 1220x2656 sharp=1.00 …`。
+- `--sr-sharp` 默认 **1.00**（原 0.35）；low 路径有效系数 1.5×uSharp，`--sr-ring-lo` 1.35。
+- 说明：真正的低清来源（游戏 `cmd game set --downscale 0.80`、视频源低于屏幕）仍需设备侧把系统放大后的帧喂进来；本轮只是让 SR 的源尺度与插件基线一致，并把锐化调到肉眼可见。
+
+### 2. overlay 呈现性能（r12：overlay fps 33 vs none 47）
+- **去掉 FBO→window 全屏 blit**：当 overlay EGL window surface 为当前上下文且 `present != lock`（`direct_win`）时，最终 pass **直接画进默认帧缓冲 0**——无 sr 时源帧直接画到 0；有 sr 时源帧→g_fbo（供 0.5/down 采样与原图），SR pass 直接渲染到 0；然后只 `eglSwapBuffers`。锁存/离屏模式仍走 FBO（dump/readback 不变）。
+- **`eglSwapInterval(0)`**（新增 `--swap-interval N`，默认 0）：窗口 surface 建好后设置并打印 `eglSwapInterval(0) set on window surface (swap_behavior=0x…)`，不再等 vsync 阻塞。
+- dump 仍从 bound 的 out_fbo（0 或 FBO2/FBO）`glReadPixels`，两种方向 path 都可用。
+
+产物：`cfss_rt.jar` 12758 B、`libcfss_rt.so` 29632 B；`cfss_rt`、`rt_ctl.sh` 未变。
+
+### 设备验证
+```sh
+M=/data/adb/modules/cfss_universal/backends/qcom_npu
+$M/cfss_rt --seconds 6 --overlay none --sr lite --dump-frame 30 --out /data/local/tmp/rt        # 默认 down=0.8 sharp=1.0
+$M/cfss_rt --seconds 6 --overlay layer --sr lite --dump-frame 30 --out /data/local/tmp/rt       # 看 fps 是否回到 45+
+$M/cfss_rt --seconds 6 --overlay layer --sr off                                                 # 基线对照
+$M/cfss_rt --seconds 6 --overlay none --sr lite --sr-down 0.5 --sr-sharp 1.5 --dump-frame 30 --out /data/local/tmp/rt
+```

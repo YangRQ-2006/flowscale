@@ -207,7 +207,10 @@ static GLuint g_progOES = 0, g_prog2D = 0, g_texOES = 0, g_tex2D = 0, g_fbo = 0,
 static GLint g_uFlipOES = -1, g_uTexOES = -1, g_uFlip2D = -1, g_uTex2D = -1;
 /* round 10: GPU sr_lite pass (0.5x downsample -> sr_lite -> full-res FBO) */
 static int g_sr_mode = 0;
-static int g_sr_quality = 0;  /* 0 = low (5-tap fast), 1 = high (full Catmull-Rom sr_lite.frag) */
+static int g_sr_dw = 0, g_sr_dh = 0;
+static int g_sr_quality = 0;
+static float g_sr_down = 0.80f;      /* sr source scale vs full-res (0.5..1.0) */
+static int g_swap_interval = 0;      /* eglSwapInterval (0 = don't block on vsync) */  /* 0 = low (5-tap fast), 1 = high (full Catmull-Rom sr_lite.frag) */
 static float g_sr_sharp = 0.35f, g_sr_lo = 1.35f, g_sr_hi = 2.35f;
 static float g_hud[64]; static int g_hud_n = 0;
 static GLuint g_progSR = 0, g_coltex2 = 0, g_fbo2 = 0, g_srDownTex = 0, g_srDownFbo = 0;
@@ -325,7 +328,10 @@ static int init_gl(void) {
     }
     LOGI("sr_lite quality=%s (%s)", g_sr_quality ? "high" : "low",
          g_sr_quality ? "Catmull-Rom 4x4 + directional sharpen (full)" : "5-tap bilinear + unsharp + anti-ring (fast)");
-    int hw = g_w / 2, hh = g_h / 2;
+    int hw = (int)(g_w * g_sr_down + 0.5f), hh = (int)(g_h * g_sr_down + 0.5f);
+    if (hw < 16) hw = 16; if (hh < 16) hh = 16;
+    if (hw > g_w) hw = g_w; if (hh > g_h) hh = g_h;
+    g_sr_dw = hw; g_sr_dh = hh;
     glGenTextures(1, &g_srDownTex);
     glBindTexture(GL_TEXTURE_2D, g_srDownTex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -349,8 +355,8 @@ static int init_gl(void) {
     st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     if (st != GL_FRAMEBUFFER_COMPLETE) { LOGI("srOut FBO incomplete 0x%x", st); return -2; }
-    LOGI("sr_lite pass ready: src %dx%d -> out %dx%d sharp=%.2f ringLo=%.2f ringHi=%.2f hud=%d",
-         hw, hh, g_w, g_h, g_sr_sharp, g_sr_lo, g_sr_hi, g_hud_n);
+    LOGI("sr_lite pass ready: src %dx%d (down=%.3f) -> out %dx%d sharp=%.2f ringLo=%.2f ringHi=%.2f hud=%d",
+         hw, hh, g_sr_down, g_w, g_h, g_sr_sharp, g_sr_lo, g_sr_hi, g_hud_n);
   }
   return 0;
 }
@@ -392,11 +398,14 @@ JNIEXPORT jint JNICALL Java_CfssRt_nativeInit(JNIEnv* env, jclass clazz, jobject
                                               jint w, jint h, jint mode, jint flip,
                                               jstring dumpPath, jint dumpFrame, jint importMode, jint presentMode,
                                               jint srMode, jint srQuality, jfloat srSharp, jfloat srLo, jfloat srHi,
+                                              jfloat srDown, jint swapInterval,
                                               jfloatArray hudRects, jint hudN) {
   (void)clazz; (void)mode;
   g_w = w; g_h = h; g_flip = flip; g_dump_frame = dumpFrame;
   g_import = importMode; g_present = presentMode;
   g_sr_mode = srMode; g_sr_quality = srQuality; g_sr_sharp = srSharp; g_sr_lo = srLo; g_sr_hi = srHi;
+  g_sr_down = (srDown < 0.25f) ? 0.25f : (srDown > 1.0f ? 1.0f : srDown);
+  g_swap_interval = swapInterval;
   g_hud_n = 0;
   if (hudRects != NULL && hudN > 0) {
     jsize len = (*env)->GetArrayLength(env, hudRects);
@@ -456,7 +465,12 @@ JNIEXPORT jint JNICALL Java_CfssRt_nativeInit(JNIEnv* env, jclass clazz, jobject
       if (!eglMakeCurrent(g_dpy, g_winsurf, g_winsurf, g_ctx)) {
         LOGI("eglMakeCurrent(window) failed 0x%x -> staying on pbuffer", eglGetError());
         eglDestroySurface(g_dpy, g_winsurf); g_winsurf = EGL_NO_SURFACE;
-      } else { g_use_win = 1; }
+      } else {
+        g_use_win = 1;
+        eglSwapInterval(g_dpy, g_swap_interval);
+        EGLint got = -1; eglQuerySurface(g_dpy, g_winsurf, EGL_SWAP_BEHAVIOR, &got);
+        LOGI("eglSwapInterval(%d) set on window surface (swap_behavior=0x%x)", g_swap_interval, got);
+      }
     }
   }
   if (init_gl() != 0) return -2;
@@ -530,8 +544,14 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
   if (!use_egl) rc = import_cpu(env, hbObj);
   if (rc != 0) return -100 + rc;
 
-  /* ---- draw source -> FBO (g_coltex) ---- */
-  glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+  /* round 13: when the overlay EGL window surface is current, render the FINAL pass straight into
+   * the default framebuffer (0) -- no full-screen FBO -> window glBlitFramebuffer, no vsync wait
+   * (eglSwapInterval(0)).  Lock-present / offscreen keep FBO targets for dump + readback. */
+  int direct_win = (g_use_win && g_present != 2);
+  GLuint draw_fbo = (!g_sr_mode && direct_win) ? 0 : g_fbo;
+
+  /* ---- draw source -> FBO (g_coltex) or directly to window 0 ---- */
+  glBindFramebuffer(GL_FRAMEBUFFER, draw_fbo);
   glViewport(0, 0, g_w, g_h);
   glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_SCISSOR_TEST);
   if (use_egl) {
@@ -557,16 +577,17 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
     if (g_fail_tex <= 3) LOGI("draw glError 0x%x (frame %d, import=%s)", e, idx, use_egl ? "egl" : "cpu");
   }
 
-  GLuint out_fbo = g_fbo;
-  /* ---- optional GPU sr_lite pass: 0.5x downsample -> Catmull-Rom+directional sharpen -> full res ---- */
+  GLuint out_fbo = draw_fbo;
+  /* ---- optional GPU sr_lite pass: downsample by g_sr_down -> sharpen -> full res ---- */
   if (g_sr_mode) {
     double t_sr0 = now_us();
-    int hw = g_w / 2, hh = g_h / 2;
+    int hw = g_sr_dw, hh = g_sr_dh;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_srDownFbo);
     glBlitFramebuffer(0, 0, g_w, g_h, 0, 0, hw, hh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
     { GLenum eb = glGetError(); if (eb != GL_NO_ERROR) { g_fail_tex++; if (g_fail_tex <= 3) LOGI("sr downsample blit glError 0x%x (frame %d)", eb, idx); } }
-    glBindFramebuffer(GL_FRAMEBUFFER, g_fbo2);
+    out_fbo = direct_win ? 0 : g_fbo2;
+    glBindFramebuffer(GL_FRAMEBUFFER, out_fbo);
     glViewport(0, 0, g_w, g_h);
     glUseProgram(g_progSR);
     glUniform1i(g_uSrSrc, 0);
@@ -577,7 +598,7 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
     if (g_uSrHi >= 0) glUniform1f(g_uSrHi, g_sr_hi);
     glUniform1i(g_uSrHudN, g_hud_n);
     if (g_hud_n > 0) glUniform4fv(g_uSrHud, g_hud_n, g_hud);
-    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, g_coltex);   /* original full-res (flipped) */
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, g_coltex);
     glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, g_srDownTex);
     glBindVertexArray(g_vao);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -589,7 +610,6 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
     g_sr_us_sum += (tsr - t_sr0); g_sr_calls++;
     GLenum e2 = glGetError();
     if (e2 != GL_NO_ERROR) { g_fail_tex++; if (g_fail_tex <= 3) LOGI("sr pass glError 0x%x (frame %d)", e2, idx); }
-    out_fbo = g_fbo2;
   }
 
   /* ---- dump from the output FBO (works in every present mode) ---- */
@@ -606,14 +626,8 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
   }
 
   /* ---- present ---- */
-  if (g_use_win && g_present != 2) {
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, out_fbo);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-    glBlitFramebuffer(0, 0, g_w, g_h, 0, 0, g_w, g_h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glFinish();
-    GLenum se = glGetError();
-    if (se != GL_NO_ERROR && g_fail_swap++ < 3) LOGI("blit glError 0x%x", se);
+  if (direct_win) {
+    /* final pass was rendered straight into the window default FB: just swap */
     clear_egl_err();
     if (!eglSwapBuffers(g_dpy, g_winsurf)) {
       EGLint ee = eglGetError();
@@ -625,8 +639,7 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
         eglDestroySurface(g_dpy, g_winsurf); g_winsurf = EGL_NO_SURFACE; g_use_win = 0;
       }
     }
-  }
-  if (g_have_win && g_present == 2) {
+  } else if (g_have_win && g_present == 2) {
     unsigned char* px = (unsigned char*)malloc((size_t)g_w * g_h * 4u);
     ANativeWindow_Buffer buf;
     int lr = ANativeWindow_lock(g_win, &buf, NULL);
