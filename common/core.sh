@@ -480,7 +480,7 @@ cfss_rt_apply() {
     _rtc="$CFSS_MODULE_DIR/backends/qcom_npu/rt_ctl.sh"
     [ -x "$_rtc" ] || return 0
     [ "${FEATURE_SUPERRES:-0}" = "1" ] || [ "${FEATURE_FRAMEGEN:-0}" = "1" ] || return 0
-    CFSS_PACKAGE="$_pkg" CFSS_PLUGIN_DIR="${CURRENT_PLUGIN_DIR:-}" \
+    CFSS_PACKAGE="$_pkg" CFSS_PLUGIN_DIR="${CURRENT_PLUGIN_DIR:-}" CFSS_RT_OVERLAY="${CFSS_RT_OVERLAY:-layer}" \
       CFSS_CONTEXT_FILE="$CFSS_RUNTIME_ROOT/$_pkg/context.env" \
       sh "$_rtc" start >> "$CFSS_LOG_DIR/core.log" 2>&1 \
       && cfss_log "rt cfss_rt started for $_pkg" \

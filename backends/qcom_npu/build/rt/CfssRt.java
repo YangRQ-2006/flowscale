@@ -174,6 +174,25 @@ public class CfssRt {
             txn.getClass().getDeclaredMethod("setPosition", sc, float.class, float.class).invoke(txn, sctl, 0f, 0f);
             /* round 9: SF showed bounds {0,0,2656,1220} (transposed) with Transaction.setBufferSize/setGeometry;
              * rely only on Builder.setBufferSize(w,h) + Transaction.setPosition(0,0) now. */
+            /* round 15 (user bug): overlay layer MUST be non-touchable.  Without InputWindowInfo the
+             * layer gets inputConfig=NO_INPUT_CHANNEL only (no NOT_TOUCHABLE) and blocks input to the app
+             * underneath ("抖音无法触控").  Set an InputWindowHandle with
+             * inputConfig = NOT_TOUCHABLE(8) | NOT_FOCUSABLE(4), touchableRegion = empty. */
+            try {
+                Class<?> iwhC = Class.forName("android.view.InputWindowHandle");
+                Class<?> iahC = Class.forName("android.view.InputApplicationHandle");
+                Object iah = iahC.getDeclaredConstructor().newInstance();
+                Object iwh = iwhC.getDeclaredConstructor(iahC, int.class).newInstance(iah, 0);
+                java.lang.reflect.Field fName = iwhC.getDeclaredField("name"); fName.setAccessible(true); fName.set(iwh, name);
+                java.lang.reflect.Field fIc = iwhC.getDeclaredField("inputConfig"); fIc.setAccessible(true); fIc.setInt(iwh, 8 | 4);
+                java.lang.reflect.Field fTr = iwhC.getDeclaredField("touchableRegion"); fTr.setAccessible(true); fTr.set(iwh, new android.graphics.Region());
+                java.lang.reflect.Field fFr = iwhC.getDeclaredField("frame"); fFr.setAccessible(true); fFr.set(iwh, new Rect(0, 0, w, h));
+                java.lang.reflect.Field fDi = iwhC.getDeclaredField("displayId"); fDi.setAccessible(true); fDi.setInt(iwh, 0);
+                java.lang.reflect.Method mIw = txn.getClass().getDeclaredMethod("setInputWindowInfo", sc, iwhC);
+                mIw.setAccessible(true);
+                mIw.invoke(txn, sctl, iwh);
+                log("overlay InputWindowInfo set (NOT_TOUCHABLE|NOT_FOCUSABLE, empty touchableRegion)");
+            } catch (Throwable t) { log("overlay setInputWindowInfo: " + chain(t)); }
             txn.getClass().getDeclaredMethod("apply").invoke(txn);
             log("overlay Transaction show/setLayer(0x40000000)/setPosition/apply ok");
         } catch (Throwable t) { log("overlay Transaction: " + chain(t)); }
@@ -300,12 +319,41 @@ public class CfssRt {
         log("hud inline: " + n[0] + " rect(s)");
     }
 
+    private static String findNpuSock() {
+        try {
+            String env = System.getenv("CFSS_NPU_SOCK");
+            if (env != null && new java.io.File(env).exists()) return env;
+            String[] bases = { "/data/local/tmp/cfss_qnn_state", "/data/local/tmp/cfss", "/data/local/tmp" };
+            for (String b : bases) {
+                java.io.File d = new java.io.File(b);
+                if (!d.isDirectory()) continue;
+                java.io.File[] subs = d.listFiles();
+                if (subs == null) continue;
+                for (java.io.File sub : subs) {
+                    if (sub.isFile() && sub.getName().startsWith("qnn_runner_") && sub.getName().endsWith(".sock")) return sub.getAbsolutePath();
+                    if (sub.isDirectory()) {
+                        java.io.File[] fs = sub.listFiles();
+                        if (fs == null) continue;
+                        for (java.io.File f : fs) if (f.getName().startsWith("qnn_runner_") && f.getName().endsWith(".sock")) return f.getAbsolutePath();
+                    }
+                }
+            }
+        } catch (Throwable t) { log("findNpuSock: " + chain(t)); }
+        return null;
+    }
+
     /* ------------------------------------------------ JNI */
     private static native int nativeInit(Object overlaySurface, int w, int h, int mode, int flip,
                                          String dumpPath, int dumpFrame, int importMode, int presentMode,
                                          int srMode, int srQuality, float srSharp, float srRingLo, float srRingHi,
-                                         float srDown, int swapInterval, float[] hudRects, int hudN);
+                                         float srDown, int swapInterval,
+                                         int tsrMode, float tsrTau, float tsrAmax, float tsrDetail,
+                                         float[] hudRects, int hudN);
+    private static native int nativeNpuInit(String sockPath, String shmDir);
     private static native int nativeAttach();
+    private static native double nativeGetTsrMs();
+    private static native double nativeGetFlowMs();
+    private static native int nativeGetFlowStats(int[] out);
     private static native long nativeFrame(Object hardwareBuffer, long ptsNs, int idx);
     private static native int nativeGetFailCounts(int[] out);
     private static native double nativeGetSrMs();
@@ -342,11 +390,12 @@ public class CfssRt {
         int n; synchronized (sLock) { n = sNFrames; }
         double el = (SystemClock.uptimeMillis() - sTStart) / 1000.0;
         if (el <= 0) el = 1e-3;
-        double srMs = 0; long srCalls = 0;
-        try { srMs = nativeGetSrMs(); srCalls = nativeGetSrCalls(); } catch (Throwable ignored) {}
+        double srMs = 0; long srCalls = 0; double tsrMs = 0, flowMs = 0;
+        try { srMs = nativeGetSrMs(); srCalls = nativeGetSrCalls(); tsrMs = nativeGetTsrMs(); flowMs = nativeGetFlowMs(); } catch (Throwable ignored) {}
         statsLine(String.format("%s: frames=%d elapsed=%.1fs fps=%.1f draw_avg=%.2fms p50=%.2fms p95=%.2fms p99=%.2fms age_p50=%.2fms age_p95=%.2fms sr_pass_avg=%.2fms sr_calls=%d",
                 tag, n, el, n / el, avg(sLat, n) / 1000.0, pct(sLat, n, 0.5) / 1000.0, pct(sLat, n, 0.95) / 1000.0,
-                pct(sLat, n, 0.99) / 1000.0, pct(sAge, n, 0.5) / 1000.0, pct(sAge, n, 0.95) / 1000.0, srMs, srCalls));
+                pct(sLat, n, 0.99) / 1000.0, pct(sAge, n, 0.5) / 1000.0, pct(sAge, n, 0.95) / 1000.0, srMs, srCalls)
+                + String.format(" tsr_pass_avg=%.2fms flow_avg=%.2fms", tsrMs, flowMs));
     }
 
     private static void finishAndExit(int waitMs) {
@@ -375,6 +424,8 @@ public class CfssRt {
         String srArg = "off", srQual = "low", hudJson = null, hudInline = null;
         float srSharp = 1.0f, srLo = 1.35f, srHi = 2.35f, srDown = -1f;
         int swapInterval = 0;  /* round 13: don't block on vsync (was default 1 on window surfaces) */
+        String tsrArg = "on", npuSock = null, shmDir = "/data/local/tmp/cfss_shm";
+        float tsrTau = 0.030f, tsrAmax = 0.5f, tsrDetail = 0.5f;
         for (int i = 0; i < args.length; i++) {
             if (args[i].equals("--lib") && i + 1 < args.length) lib = args[++i];
             else if (args[i].equals("--out") && i + 1 < args.length) outDir = args[++i];
@@ -393,6 +444,12 @@ public class CfssRt {
             else if (args[i].equals("--sr-quality") && i + 1 < args.length) srQual = args[++i];
             else if (args[i].equals("--sr-down") && i + 1 < args.length) srDown = Float.parseFloat(args[++i]);
             else if (args[i].equals("--swap-interval") && i + 1 < args.length) swapInterval = Integer.parseInt(args[++i]);
+            else if (args[i].equals("--sr-tsr") && i + 1 < args.length) tsrArg = args[++i];
+            else if (args[i].equals("--npu-sock") && i + 1 < args.length) npuSock = args[++i];
+            else if (args[i].equals("--shm-dir") && i + 1 < args.length) shmDir = args[++i];
+            else if (args[i].equals("--tsr-tau") && i + 1 < args.length) tsrTau = Float.parseFloat(args[++i]);
+            else if (args[i].equals("--tsr-alpha-max") && i + 1 < args.length) tsrAmax = Float.parseFloat(args[++i]);
+            else if (args[i].equals("--tsr-detail") && i + 1 < args.length) tsrDetail = Float.parseFloat(args[++i]);
             else if (args[i].equals("--sr-sharp") && i + 1 < args.length) srSharp = Float.parseFloat(args[++i]);
             else if (args[i].equals("--sr-ring-lo") && i + 1 < args.length) srLo = Float.parseFloat(args[++i]);
             else if (args[i].equals("--sr-ring-hi") && i + 1 < args.length) srHi = Float.parseFloat(args[++i]);
@@ -436,13 +493,16 @@ public class CfssRt {
             } catch (Throwable t) { log("dpi default: " + chain(t)); }
         }
         int srMode = srArg.equals("lite") ? 1 : 0;
+        int tsrMode = (tsrArg.equals("on") || tsrArg.equals("1")) ? 1 : 0;
+        if (npuSock == null) npuSock = findNpuSock();
         int srQuality = srQual.equals("high") ? 1 : 0;
         float[] hudRects = new float[64]; int[] hudN = new int[]{0};
         if (hudJson != null) loadHudJson(hudJson, hudRects, hudN, w, h);
         if (hudInline != null) parseHudInline(hudInline, hudRects, hudN, w, h);
         log("target " + w + "x" + h + " dpi=" + dpi + " overlay=" + overlay + " vflip=" + vflip
                 + " import=" + impArg + " present=" + presArg + " sr=" + srArg + "/" + srQual
-                + String.format(" sr_down=%.3f sr_sharp=%.2f swap_interval=%d", srDown, srSharp, swapInterval) + " hud=" + hudN[0]
+                + String.format(" sr_down=%.3f sr_sharp=%.2f swap_interval=%d", srDown, srSharp, swapInterval)
+                + String.format(" tsr=%s tau=%.3f aMax=%.2f detail=%.2f npu_sock=%s", tsrArg, tsrTau, tsrAmax, tsrDetail, npuSock) + " hud=" + hudN[0]
                 + " seconds=" + seconds + " maxFrames=" + maxFrames + " statsFile=" + (sStatsFile == null ? "(none)" : sStatsFile));
 
         sReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
@@ -462,8 +522,16 @@ public class CfssRt {
             if (ovSurf == null) log("overlay unavailable -> running offscreen (no visible output)");
         }
         String dumpPath = (dumpFrame >= 0) ? (outDir + "/rt_dump.ppm") : null;
+        if (tsrMode != 0) {
+            try {
+                int nr = nativeNpuInit(npuSock == null ? "" : npuSock, shmDir);
+                log("npu flow init rc=" + nr + " sock=" + npuSock + " shmDir=" + shmDir);
+                if (nr != 0) log("npu flow unavailable -> TSR runs with zero flow (no temporal warp)");
+            } catch (Throwable t) { log("nativeNpuInit: " + chain(t)); }
+        }
         int rc = nativeInit(ovSurf, w, h, 0, vflip, dumpPath, dumpFrame, impMode, presMode,
-                srMode, srQuality, srSharp, srLo, srHi, srDown, swapInterval, hudRects, hudN[0]);
+                srMode, srQuality, srSharp, srLo, srHi, srDown, swapInterval,
+                tsrMode, tsrTau, tsrAmax, tsrDetail, hudRects, hudN[0]);
         if (rc != 0) { log("nativeInit failed rc=" + rc); System.exit(2); }
 
         final ImageReader fReader = sReader;
