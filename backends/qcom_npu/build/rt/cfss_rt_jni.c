@@ -146,6 +146,51 @@ static const char* FRAG_SR =
   "  oColor = vec4(clamp(s, 0.0, 1.0), 1.0);\n"
   "}\n";
 
+
+/* sr_lite fast path (round 12, --sr-quality low): 5 bilinear taps per output pixel
+ * (center + 4 neighbours at +-1 source pixel), unsharp-mask sharpening + anti-ringing clamp.
+ * Same uniforms as FRAG_SR (uRingLo used as the band gain; uRingHi unused). */
+static const char* FRAG_SR_FAST =
+  "#version 300 es\n"
+  "precision highp float;\n"
+  "uniform sampler2D uSrc;\n"
+  "uniform sampler2D uOrig;\n"
+  "uniform vec2  uSrcSize;\n"
+  "uniform float uSharp;\n"
+  "uniform float uRingLo;\n"
+  "uniform float uRingHi;\n"
+  "uniform vec4  uHud[16];\n"
+  "uniform int   uHudCount;\n"
+  "in  vec2 vUv;\n"
+  "out vec4 oColor;\n"
+  "void main() {\n"
+  "  vec2 uv = vUv;\n"
+  "  if (uHudCount > 0) {\n"
+  "    vec2 huv = vec2(uv.x, 1.0 - uv.y);\n"
+  "    for (int i = 0; i < 16; i++) {\n"
+  "      if (i >= uHudCount) break;\n"
+  "      vec4 r = uHud[i];\n"
+  "      if (huv.x >= r.x && huv.x <= r.z && huv.y >= r.y && huv.y <= r.w) {\n"
+  "        oColor = vec4(texture(uOrig, uv).rgb, 1.0);\n"
+  "        return;\n"
+  "      }\n"
+  "    }\n"
+  "  }\n"
+  "  vec2 o = 1.0 / uSrcSize;\n"
+  "  vec3 c = texture(uSrc, uv).rgb;\n"
+  "  vec3 l = texture(uSrc, uv + vec2(-o.x, 0.0)).rgb;\n"
+  "  vec3 r = texture(uSrc, uv + vec2( o.x, 0.0)).rgb;\n"
+  "  vec3 u = texture(uSrc, uv + vec2(0.0, -o.y)).rgb;\n"
+  "  vec3 d = texture(uSrc, uv + vec2(0.0,  o.y)).rgb;\n"
+  "  vec3 avg = 0.25 * (l + r + u + d);\n"
+  "  vec3 s = c + uSharp * 1.5 * (c - avg);\n"
+  "  vec3 cmin = min(c, min(min(l, r), min(u, d)));\n"
+  "  vec3 cmax = max(c, max(max(l, r), max(u, d)));\n"
+  "  vec3 mid = 0.5 * (cmin + cmax);\n"
+  "  vec3 halfSpan = max(0.5 * (cmax - cmin), vec3(1.0 / 512.0));\n"
+  "  s = clamp(s, mid - uRingLo * halfSpan, mid + uRingLo * halfSpan);\n"
+  "  oColor = vec4(clamp(s, 0.0, 1.0), 1.0);\n"
+  "}\n";
 static EGLDisplay g_dpy = EGL_NO_DISPLAY;
 static EGLContext g_ctx = EGL_NO_CONTEXT;
 static EGLSurface g_winsurf = EGL_NO_SURFACE;   /* overlay window surface (swap path) */
@@ -162,6 +207,7 @@ static GLuint g_progOES = 0, g_prog2D = 0, g_texOES = 0, g_tex2D = 0, g_fbo = 0,
 static GLint g_uFlipOES = -1, g_uTexOES = -1, g_uFlip2D = -1, g_uTex2D = -1;
 /* round 10: GPU sr_lite pass (0.5x downsample -> sr_lite -> full-res FBO) */
 static int g_sr_mode = 0;
+static int g_sr_quality = 0;  /* 0 = low (5-tap fast), 1 = high (full Catmull-Rom sr_lite.frag) */
 static float g_sr_sharp = 0.35f, g_sr_lo = 1.35f, g_sr_hi = 2.35f;
 static float g_hud[64]; static int g_hud_n = 0;
 static GLuint g_progSR = 0, g_coltex2 = 0, g_fbo2 = 0, g_srDownTex = 0, g_srDownFbo = 0;
@@ -259,8 +305,8 @@ static int init_gl(void) {
 
   if (g_sr_mode) {
     GLint dummy1 = -1, dummy2 = -1;
-    g_progSR = link_prog(FRAG_SR, &dummy1, &dummy2);   /* link_prog only resolves uTex/uFlip (for OES/2D progs) */
-    if (!g_progSR) { LOGI("sr_lite program failed"); return -3; }
+    g_progSR = link_prog(g_sr_quality ? FRAG_SR : FRAG_SR_FAST, &dummy1, &dummy2);
+    if (!g_progSR) { LOGI("sr_lite program failed (quality=%s)", g_sr_quality ? "high" : "low"); return -3; }
     /* round 11: resolve every sr_lite uniform by its real name and log the locations */
     g_uSrSrc   = glGetUniformLocation(g_progSR, "uSrc");
     g_uSrSize  = glGetUniformLocation(g_progSR, "uSrcSize");
@@ -273,10 +319,12 @@ static int init_gl(void) {
     g_uSrHudN  = glGetUniformLocation(g_progSR, "uHudCount");
     LOGI("sr_lite uniforms: uSrc=%d uSrcSize=%d uOrig=%d uSharp=%d uRingLo=%d uRingHi=%d uHud=%d uHudCount=%d",
          g_uSrSrc, g_uSrSize, g_uSrOrig, g_uSrSharp, g_uSrLo, g_uSrHi, g_uSrHud, g_uSrHudN);
-    if (g_uSrSrc < 0 || g_uSrSize < 0 || g_uSrOrig < 0 || g_uSrSharp < 0 || g_uSrLo < 0 || g_uSrHi < 0 || g_uSrHudN < 0) {
+    if (g_uSrSrc < 0 || g_uSrSize < 0 || g_uSrOrig < 0 || g_uSrSharp < 0 || g_uSrHudN < 0) {
       LOGI("sr_lite: MISSING uniform location(s) -> abort init");
       return -3;
     }
+    LOGI("sr_lite quality=%s (%s)", g_sr_quality ? "high" : "low",
+         g_sr_quality ? "Catmull-Rom 4x4 + directional sharpen (full)" : "5-tap bilinear + unsharp + anti-ring (fast)");
     int hw = g_w / 2, hh = g_h / 2;
     glGenTextures(1, &g_srDownTex);
     glBindTexture(GL_TEXTURE_2D, g_srDownTex);
@@ -343,12 +391,12 @@ JNIEXPORT jint JNICALL Java_CfssRt_nativeAttach(JNIEnv* env, jclass clazz) {
 JNIEXPORT jint JNICALL Java_CfssRt_nativeInit(JNIEnv* env, jclass clazz, jobject overlaySurface,
                                               jint w, jint h, jint mode, jint flip,
                                               jstring dumpPath, jint dumpFrame, jint importMode, jint presentMode,
-                                              jint srMode, jfloat srSharp, jfloat srLo, jfloat srHi,
+                                              jint srMode, jint srQuality, jfloat srSharp, jfloat srLo, jfloat srHi,
                                               jfloatArray hudRects, jint hudN) {
   (void)clazz; (void)mode;
   g_w = w; g_h = h; g_flip = flip; g_dump_frame = dumpFrame;
   g_import = importMode; g_present = presentMode;
-  g_sr_mode = srMode; g_sr_sharp = srSharp; g_sr_lo = srLo; g_sr_hi = srHi;
+  g_sr_mode = srMode; g_sr_quality = srQuality; g_sr_sharp = srSharp; g_sr_lo = srLo; g_sr_hi = srHi;
   g_hud_n = 0;
   if (hudRects != NULL && hudN > 0) {
     jsize len = (*env)->GetArrayLength(env, hudRects);
@@ -525,8 +573,8 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
     glUniform1i(g_uSrOrig, 1);
     glUniform2f(g_uSrSize, (float)hw, (float)hh);
     glUniform1f(g_uSrSharp, g_sr_sharp);
-    glUniform1f(g_uSrLo, g_sr_lo);
-    glUniform1f(g_uSrHi, g_sr_hi);
+    if (g_uSrLo >= 0) glUniform1f(g_uSrLo, g_sr_lo);
+    if (g_uSrHi >= 0) glUniform1f(g_uSrHi, g_sr_hi);
     glUniform1i(g_uSrHudN, g_hud_n);
     if (g_hud_n > 0) glUniform4fv(g_uSrHud, g_hud_n, g_hud);
     glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, g_coltex);   /* original full-res (flipped) */

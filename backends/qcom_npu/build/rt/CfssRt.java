@@ -303,7 +303,7 @@ public class CfssRt {
     /* ------------------------------------------------ JNI */
     private static native int nativeInit(Object overlaySurface, int w, int h, int mode, int flip,
                                          String dumpPath, int dumpFrame, int importMode, int presentMode,
-                                         int srMode, float srSharp, float srRingLo, float srRingHi,
+                                         int srMode, int srQuality, float srSharp, float srRingLo, float srRingHi,
                                          float[] hudRects, int hudN);
     private static native int nativeAttach();
     private static native long nativeFrame(Object hardwareBuffer, long ptsNs, int idx);
@@ -372,7 +372,7 @@ public class CfssRt {
         String impArg = "auto", presArg = "auto";
         double seconds = 10.0;
         int maxFrames = 0, w = 0, h = 0, vflip = 1, dumpFrame = -1, statsEvery = 60;  /* round 10: vflip default 1 */
-        String srArg = "off", hudJson = null, hudInline = null;
+        String srArg = "off", srQual = "low", hudJson = null, hudInline = null;
         float srSharp = 0.35f, srLo = 1.35f, srHi = 2.35f;
         for (int i = 0; i < args.length; i++) {
             if (args[i].equals("--lib") && i + 1 < args.length) lib = args[++i];
@@ -389,6 +389,7 @@ public class CfssRt {
             else if (args[i].equals("--w") && i + 1 < args.length) w = Integer.parseInt(args[++i]);
             else if (args[i].equals("--h") && i + 1 < args.length) h = Integer.parseInt(args[++i]);
             else if (args[i].equals("--sr") && i + 1 < args.length) srArg = args[++i];
+            else if (args[i].equals("--sr-quality") && i + 1 < args.length) srQual = args[++i];
             else if (args[i].equals("--sr-sharp") && i + 1 < args.length) srSharp = Float.parseFloat(args[++i]);
             else if (args[i].equals("--sr-ring-lo") && i + 1 < args.length) srLo = Float.parseFloat(args[++i]);
             else if (args[i].equals("--sr-ring-hi") && i + 1 < args.length) srHi = Float.parseFloat(args[++i]);
@@ -426,11 +427,12 @@ public class CfssRt {
             } catch (Throwable t) { log("dpi default: " + chain(t)); }
         }
         int srMode = srArg.equals("lite") ? 1 : 0;
+        int srQuality = srQual.equals("high") ? 1 : 0;
         float[] hudRects = new float[64]; int[] hudN = new int[]{0};
         if (hudJson != null) loadHudJson(hudJson, hudRects, hudN, w, h);
         if (hudInline != null) parseHudInline(hudInline, hudRects, hudN, w, h);
         log("target " + w + "x" + h + " dpi=" + dpi + " overlay=" + overlay + " vflip=" + vflip
-                + " import=" + impArg + " present=" + presArg + " sr=" + srArg + " hud=" + hudN[0]
+                + " import=" + impArg + " present=" + presArg + " sr=" + srArg + "/" + srQual + " hud=" + hudN[0]
                 + " seconds=" + seconds + " maxFrames=" + maxFrames + " statsFile=" + (sStatsFile == null ? "(none)" : sStatsFile));
 
         sReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
@@ -451,7 +453,7 @@ public class CfssRt {
         }
         String dumpPath = (dumpFrame >= 0) ? (outDir + "/rt_dump.ppm") : null;
         int rc = nativeInit(ovSurf, w, h, 0, vflip, dumpPath, dumpFrame, impMode, presMode,
-                srMode, srSharp, srLo, srHi, hudRects, hudN[0]);
+                srMode, srQuality, srSharp, srLo, srHi, hudRects, hudN[0]);
         if (rc != 0) { log("nativeInit failed rc=" + rc); System.exit(2); }
 
         final ImageReader fReader = sReader;

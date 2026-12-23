@@ -470,6 +470,28 @@ cfss_apply_backends() {
             cfss_log "backend $_be_id failed for $_pkg"
         fi
     done
+    cfss_rt_apply "$_pkg"
+}
+
+# ---- 实时渲染层（cfss_rt：VirtualDisplay 镜像 → GL sr_lite → overlay）--------
+# 进入插件应用且 FEATURE_SUPERRES / FEATURE_FRAMEGEN 任一开启时启动（context.env 里已有全部参数）
+cfss_rt_apply() {
+    _pkg="$1"
+    _rtc="$CFSS_MODULE_DIR/backends/qcom_npu/rt_ctl.sh"
+    [ -x "$_rtc" ] || return 0
+    [ "${FEATURE_SUPERRES:-0}" = "1" ] || [ "${FEATURE_FRAMEGEN:-0}" = "1" ] || return 0
+    CFSS_PACKAGE="$_pkg" CFSS_PLUGIN_DIR="${CURRENT_PLUGIN_DIR:-}" \
+      CFSS_CONTEXT_FILE="$CFSS_RUNTIME_ROOT/$_pkg/context.env" \
+      sh "$_rtc" start >> "$CFSS_LOG_DIR/core.log" 2>&1 \
+      && cfss_log "rt cfss_rt started for $_pkg" \
+      || cfss_log "rt cfss_rt start failed for $_pkg"
+}
+cfss_rt_stop() {
+    _rtc="$CFSS_MODULE_DIR/backends/qcom_npu/rt_ctl.sh"
+    [ -x "$_rtc" ] || return 0
+    [ -f /data/local/tmp/cfss_rt.pid ] || return 0
+    sh "$_rtc" stop >> "$CFSS_LOG_DIR/core.log" 2>&1
+    cfss_log "rt cfss_rt stopped"
 }
 
 # ---- 自适应刷新率（per-app）-----------------------------------------------
@@ -633,6 +655,7 @@ cfss_apply_package() {
 }
 
 cfss_stop_backends_only() {
+    cfss_rt_stop
     _pkg="$1"
     [ -f "$CFSS_STATE_DIR/$_pkg.backends" ] || return 0
     while IFS= read -r _be_id; do
@@ -647,6 +670,7 @@ cfss_stop_backends_only() {
 }
 
 cfss_stop_package() {
+    cfss_rt_stop
     _pkg="$1"
     if [ -f "$CFSS_STATE_DIR/$_pkg.backends" ]; then
         while IFS= read -r _be_id; do

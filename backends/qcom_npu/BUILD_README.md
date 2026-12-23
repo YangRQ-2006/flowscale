@@ -909,3 +909,29 @@ $M/cfss_rt --seconds 5 --overlay none --sr lite --dump-frame 30 --out /data/loca
 #  期望: sr_lite uniforms 全 >=0；无 sr pass glError；tex=0；dump sum 正常
 $M/cfss_rt --seconds 5 --overlay layer --sr lite --hud-masks /data/adb/modules/cfss_universal/plugins/com.ss.android.ugc.aweme/hud_masks.json --dump-frame 30 --out /data/local/tmp/rt
 #  期望: "hud masks from …: N rect(s)" N>0
+
+---
+
+## 第十二轮（r12）：sr_lite 快速路径 `--sr-quality low|high`（默认 low，5 tap）
+
+r11 实测 sr_lite 全质量（Catmull-Rom 4×4 + 方向性锐化 + 双带限幅）sr_pass 13.9–14.2ms/帧，超 60fps 预算（draw 16.7–18.7ms，fps 45–48）。
+
+### 改动
+- 新增 `FRAG_SR_FAST`（`--sr-quality low`，**默认**）：
+  - 每输出像素 **5 次双线性采样**（中心 + 上下左右各 1 个源像素偏移，`o = 1/uSrcSize`）；
+  - 锐化：unsharp mask `s = c + 1.5·uSharp·(c − avg4)`（uSharp 默认 0.35）；
+  - 防振铃：`s` 钳到 `mid ± uRingLo·halfSpan`（mid、halfSpan 由 5 个采样的 min/max 得，uRingLo 默认 1.35）；`uRingHi` 在 fast 路径未用（location=-1 时跳过设置）；
+  - HUD 掩码逻辑不变（命中直接 `uOrig`）。
+- `--sr-quality high` 走原来的完整 `FRAG_SR`（Catmull-Rom 4×4 + 方向性斜坡锐化 + 双带限幅），便于画质对照。
+- 启动日志：`sr_lite quality=low (5-tap bilinear + unsharp + anti-ring (fast))` + `sr_lite uniforms: …`；`nativeInit` 签名增加 `srQuality`。
+- 采样数从 ~40 次/像素（16 CR + 16 gx/gy CR + 4 邻域）降到 5 次/像素，预计 sr_pass 从 14ms 降到 1–3ms（设备实测为准）。
+- `rt_ctl.sh` 仍只传 `--sr lite`（默认即 low）。
+
+产物：`cfss_rt.jar` 12537 B、`libcfss_rt.so` 29480 B；`cfss_rt`、`rt_ctl.sh` 未变。
+
+### 设备验证
+```sh
+M=/data/adb/modules/cfss_universal/backends/qcom_npu
+$M/cfss_rt --seconds 5 --overlay none --sr lite --dump-frame 30 --out /data/local/tmp/rt   # 默认 low：看 sr_pass_avg
+$M/cfss_rt --seconds 5 --overlay none --sr lite --sr-quality high --dump-frame 30 --out /data/local/tmp/rt  # 画质对照
+```
