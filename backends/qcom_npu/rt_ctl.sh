@@ -15,6 +15,13 @@ case "${1:-}" in
     ARGS="--stats-file $LOG_DIR/cfss_rt_stats.txt"
     case "${CFSS_FEATURE_SUPERRES:-0}" in 1|true|on) ARGS="$ARGS --sr lite";; esac
     HUD="${CFSS_HUD_MASKS:-}"
+    # cfss_rt 只认 {"masks":[[x0,y0,x1,y1],...]}；模块插件的是 {"regions":[{x1,y1,x2,y2,enabled}]} → 转换
+    if [ -n "$HUD" ] && [ -f "$HUD" ]; then
+        _conv="$LOG_DIR/hud_masks_rt.json"
+        if sh "$MOD/tools/hudmasks_rt.sh" "$HUD" "$_conv" 2>/dev/null && [ -s "$_conv" ]; then
+            HUD="$_conv"
+        fi
+    fi
     if [ -n "$HUD" ] && [ -f "$HUD" ]; then ARGS="$ARGS --hud-masks $HUD"; fi
     echo "=== $(date) rt_ctl start: $ARGS $*" >> "$LOG"
     sh -c "\"$HERE/cfss_rt\" $ARGS $* >> \"$LOG\" 2>&1 & echo \$! > \"$PIDF\""
