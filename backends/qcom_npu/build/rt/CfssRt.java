@@ -1,23 +1,27 @@
 /*
- * CfssRt.java -- FlowScale minimal real-time loop (round 7, app_process / root).
+ * CfssRt.java -- FlowScale minimal real-time loop (round 8, app_process / root).
  *
  *   VirtualDisplay(mirror, AUTO_MIRROR=16) -> ImageReader (RGBA_8888)
- *     -> Image.getHardwareBuffer() -> native (EGLImage -> GL_TEXTURE_EXTERNAL_OES -> blit)
- *     -> overlay SurfaceControl layer (EGL window surface, eglSwapBuffers)
- *
- * Stage 0 is a pure blit: it validates the HardwareBuffer -> EGLImage -> GL texture ->
- * overlay path and measures frame latency / fps.  (warp_blend / sr_lite come next.)
+ *     -> Image.getHardwareBuffer() -> native (EGLImage import OR CPU lock import)
+ *     -> RGBA8 FBO -> present to an overlay SurfaceControl layer:
+ *          present=swap : blit FBO -> window EGL surface -> eglSwapBuffers
+ *          present=lock : glReadPixels -> ANativeWindow_lock/unlockAndPost
+ *     (auto: egl+swap first, switch to cpu import / lock present on first failure)
  *
  * Usage (see the `cfss_rt` wrapper script):
  *   cfss_rt --seconds 10 [--frames N] [--overlay layer|none] [--vflip 0|1]
- *           [--out /data/local/tmp/rt --dump-frame 30] [--stats-every 60] [--w 1220 --h 2656]
- *           [--lib /.../libcfss_rt.so]
+ *           [--import auto|egl|cpu] [--present auto|swap|lock]
+ *           [--out /data/local/tmp/rt_out --dump-frame 30]
+ *           [--stats-every 60] [--stats-file /data/local/tmp/rt_stats.txt]
+ *           [--w 1220 --h 2656] [--lib /.../libcfss_rt.so]
  *
  * Exit codes: 0 ok, 2 init/capture failure, 3 skipped because the screen is off (Doze).
- * NOTE: VirtualDisplay mirrors produce frames only while the screen is awake.
+ * main() never calls quitSafely() (API 34+ forbids it on the main thread): a finisher
+ * thread joins the capture worker, prints the summary, cleans up and calls System.exit().
  */
 import android.content.Context;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.hardware.HardwareBuffer;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
@@ -29,12 +33,21 @@ import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Surface;
 
+import java.io.FileWriter;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 
 public class CfssRt {
     private static void log(String s) { System.err.println("[cfss_rt] " + s); }
+
+    private static void statsLine(String s) {
+        log(s);
+        if (sStatsFile != null) {
+            try { FileWriter fw = new FileWriter(sStatsFile, true); fw.write(s + "\n"); fw.close(); }
+            catch (Throwable t) { log("stats-file write: " + chain(t)); sStatsFile = null; }
+        }
+    }
 
     private static String chain(Throwable t) {
         StringBuilder sb = new StringBuilder();
@@ -59,9 +72,11 @@ public class CfssRt {
         return m.invoke(obj, args);
     }
 
-    /* ------------------------------------------------ system context (as in CfssCapture r6b) */
+    /* ------------------------------------------------ main looper / system context */
     private static boolean g_looperMine = false;
+
     private static void ensureMainLooper() {
+        if (g_looperMine) return;                 /* idempotent: never call prepareMainLooper twice */
         try { Looper.prepareMainLooper(); g_looperMine = true; log("Looper.prepareMainLooper() ok"); }
         catch (Throwable t) { log("prepareMainLooper: " + chain(t)); }
     }
@@ -136,7 +151,6 @@ public class CfssRt {
                 try { call(builder, "setName", new Class<?>[]{String.class}, name); } catch (Throwable t) { log("Builder.setName: " + chain(t)); }
             } catch (Throwable t) { log("SurfaceControl.Builder: " + chain(firstErr) + " / " + chain(t)); return null; }
         }
-        Class<?> b = builder.getClass();
         try { call(builder, "setBufferSize", new Class<?>[]{int.class, int.class}, w, h); } catch (Throwable t) { log("Builder.setBufferSize: " + chain(t)); }
         try { call(builder, "setFormat", new Class<?>[]{int.class}, PixelFormat.TRANSLUCENT); } catch (Throwable t) { log("Builder.setFormat: " + chain(t)); }
         try { call(builder, "setOpaque", new Class<?>[]{boolean.class}, Boolean.FALSE); } catch (Throwable t) { log("Builder.setOpaque: " + chain(t)); }
@@ -156,6 +170,14 @@ public class CfssRt {
             txn.getClass().getDeclaredMethod("show", sc).invoke(txn, sctl);
             txn.getClass().getDeclaredMethod("setLayer", sc, int.class).invoke(txn, sctl, Integer.valueOf(0x40000000));
             txn.getClass().getDeclaredMethod("setPosition", sc, float.class, float.class).invoke(txn, sctl, 0f, 0f);
+            /* buffer size + geometry on the transaction too (round-8 request) */
+            try { txn.getClass().getDeclaredMethod("setBufferSize", sc, int.class, int.class).invoke(txn, sctl, w, h); log("Transaction.setBufferSize ok"); }
+            catch (Throwable t) { log("Transaction.setBufferSize: " + chain(t)); }
+            try {
+                txn.getClass().getDeclaredMethod("setGeometry", sc, Rect.class, Rect.class, int.class)
+                        .invoke(txn, sctl, new Rect(0, 0, w, h), new Rect(0, 0, w, h), 0);
+                log("Transaction.setGeometry ok");
+            } catch (Throwable t) { log("Transaction.setGeometry: " + chain(t)); }
             txn.getClass().getDeclaredMethod("apply").invoke(txn);
             log("overlay Transaction show/setLayer(0x40000000)/setPosition/apply ok");
         } catch (Throwable t) { log("overlay Transaction: " + chain(t)); }
@@ -179,25 +201,70 @@ public class CfssRt {
     }
 
     /* ------------------------------------------------ JNI */
-    private static native int nativeInit(Object overlaySurface, int w, int h, int mode, int flip, String dumpPath, int dumpFrame);
+    private static native int nativeInit(Object overlaySurface, int w, int h, int mode, int flip,
+                                         String dumpPath, int dumpFrame, int importMode, int presentMode);
     private static native long nativeFrame(Object hardwareBuffer, long ptsNs, int idx);
     private static native int nativeGetFailCounts(int[] out);
     private static native void nativeClose();
 
+    /* ------------------------------------------------ run state shared with the finisher thread */
+    private static final long[] sLat = new long[200000];
+    private static final long[] sAge = new long[200000];
+    private static int sNFrames = 0;
+    private static long sTStart = 0;
+    private static String sStatsFile = null;
+    private static ImageReader sReader = null;
+    private static VirtualDisplay sVd = null;
+    private static Object[] sOverlay = null;
+    private static final Object sLock = new Object();
+
     private static double pct(long[] a, int n, double p) {
         if (n <= 0) return 0;
-        long[] c = Arrays.copyOf(a, n);
+        long[] c = Arrays.copyOf(a, Math.min(n, a.length));
         Arrays.sort(c);
-        int i = (int) Math.min(n - 1, Math.max(0, Math.round(p * (n - 1))));
+        int i = (int) Math.min(c.length - 1, Math.max(0, Math.round(p * (c.length - 1))));
         return c[i];
+    }
+
+    private static double avg(long[] a, int n) {
+        if (n <= 0) return 0;
+        double s = 0; int m = Math.min(n, a.length);
+        for (int i = 0; i < m; i++) s += a[i];
+        return s / m;
+    }
+
+    private static void printStats(String tag) {
+        int n; synchronized (sLock) { n = sNFrames; }
+        double el = (SystemClock.uptimeMillis() - sTStart) / 1000.0;
+        if (el <= 0) el = 1e-3;
+        statsLine(String.format("%s: frames=%d elapsed=%.1fs fps=%.1f draw_avg=%.2fms p50=%.2fms p95=%.2fms p99=%.2fms age_p50=%.2fms age_p95=%.2fms",
+                tag, n, el, n / el, avg(sLat, n) / 1000.0, pct(sLat, n, 0.5) / 1000.0, pct(sLat, n, 0.95) / 1000.0,
+                pct(sLat, n, 0.99) / 1000.0, pct(sAge, n, 0.5) / 1000.0, pct(sAge, n, 0.95) / 1000.0));
+    }
+
+    private static void finishAndExit(int waitMs) {
+        int n; synchronized (sLock) { n = sNFrames; }
+        printStats("summary");
+        int[] fc = new int[9];
+        try { nativeGetFailCounts(fc); } catch (Throwable t) { log("nativeGetFailCounts: " + chain(t)); }
+        statsLine("native failures: hb=" + fc[0] + " clientbuf=" + fc[1] + " eglImage=" + fc[2] + " tex=" + fc[3]
+                + " swap=" + fc[4] + " lock=" + fc[5] + " lockpost=" + fc[6]
+                + " importSwitched=" + fc[7] + " swapSwitched=" + fc[8]);
+        try { nativeClose(); } catch (Throwable t) { log("nativeClose: " + chain(t)); }
+        try { if (sVd != null) sVd.release(); } catch (Throwable t) { log("vd.release: " + chain(t)); }
+        try { if (sReader != null) sReader.close(); } catch (Throwable t) { log("reader.close: " + chain(t)); }
+        teardownOverlay(sOverlay);
+        log("done, frames=" + n + " -> exit " + (n > 0 ? 0 : 2));
+        System.exit(n > 0 ? 0 : 2);
     }
 
     public static void main(String[] args) throws Exception {
         String lib = System.getenv("CFSS_RT_LIB");
         String outDir = "/data/local/tmp/rt_out";
         String overlay = "layer";
+        String impArg = "auto", presArg = "auto";
         double seconds = 10.0;
-        int maxFrames = 0, w = 0, h = 0, vflip = 0, dumpFrame = -1, statsEvery = 60, mode = 0;
+        int maxFrames = 0, w = 0, h = 0, vflip = 0, dumpFrame = -1, statsEvery = 60;
         for (int i = 0; i < args.length; i++) {
             if (args[i].equals("--lib") && i + 1 < args.length) lib = args[++i];
             else if (args[i].equals("--out") && i + 1 < args.length) outDir = args[++i];
@@ -207,10 +274,15 @@ public class CfssRt {
             else if (args[i].equals("--vflip") && i + 1 < args.length) vflip = Integer.parseInt(args[++i]);
             else if (args[i].equals("--dump-frame") && i + 1 < args.length) dumpFrame = Integer.parseInt(args[++i]);
             else if (args[i].equals("--stats-every") && i + 1 < args.length) statsEvery = Integer.parseInt(args[++i]);
+            else if (args[i].equals("--stats-file") && i + 1 < args.length) sStatsFile = args[++i];
+            else if (args[i].equals("--import") && i + 1 < args.length) impArg = args[++i];
+            else if (args[i].equals("--present") && i + 1 < args.length) presArg = args[++i];
             else if (args[i].equals("--w") && i + 1 < args.length) w = Integer.parseInt(args[++i]);
             else if (args[i].equals("--h") && i + 1 < args.length) h = Integer.parseInt(args[++i]);
         }
         if (lib == null) { log("--lib <path to libcfss_rt.so> is required"); System.exit(2); }
+        int impMode = impArg.equals("egl") ? 1 : (impArg.equals("cpu") ? 2 : 0);
+        int presMode = presArg.equals("swap") ? 1 : (presArg.equals("lock") ? 2 : 0);
         System.load(lib);
         log("loaded " + lib + " sdk=" + android.os.Build.VERSION.SDK_INT + " release=" + android.os.Build.VERSION.RELEASE);
         ensureMainLooper();
@@ -229,102 +301,82 @@ public class CfssRt {
                 if (m != null && m.densityDpi > 0) dpi = m.densityDpi;
             } catch (Throwable t) { log("dpi default: " + chain(t)); }
         }
-        log("target " + w + "x" + h + " dpi=" + dpi + " overlay=" + overlay + " vflip=" + vflip + " seconds=" + seconds + " maxFrames=" + maxFrames);
+        log("target " + w + "x" + h + " dpi=" + dpi + " overlay=" + overlay + " vflip=" + vflip
+                + " import=" + impArg + " present=" + presArg + " seconds=" + seconds + " maxFrames=" + maxFrames);
 
-        ImageReader reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
-        VirtualDisplay vd = null;
+        sReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
         try {
             if (ctx instanceof Context) {
                 DisplayManager dm = (DisplayManager) ((Context) ctx).getSystemService(Context.DISPLAY_SERVICE);
-                vd = dm.createVirtualDisplay("cfss-rt-vd", w, h, dpi, reader.getSurface(), 16 /* AUTO_MIRROR */);
+                sVd = dm.createVirtualDisplay("cfss-rt-vd", w, h, dpi, sReader.getSurface(), 16 /* AUTO_MIRROR */);
             }
-            if (vd == null) { log("DisplayManager.createVirtualDisplay -> null"); System.exit(2); }
-            log("VirtualDisplay id=" + vd.getDisplay().getDisplayId() + " (AUTO_MIRROR)");
+            if (sVd == null) { log("DisplayManager.createVirtualDisplay -> null"); System.exit(2); }
+            log("VirtualDisplay id=" + sVd.getDisplay().getDisplayId() + " (AUTO_MIRROR)");
         } catch (Throwable t) { log("createVirtualDisplay failed: " + chain(t)); System.exit(2); }
 
-        Object[] ov = null;
         Surface ovSurf = null;
         if (overlay.equals("layer")) {
-            try { ov = buildOverlay("cfss-rt-overlay", w, h); } catch (Throwable t) { log("buildOverlay failed: " + chain(t)); }
-            if (ov != null) ovSurf = (Surface) ov[1];
+            try { sOverlay = buildOverlay("cfss-rt-overlay", w, h); } catch (Throwable t) { log("buildOverlay failed: " + chain(t)); }
+            if (sOverlay != null) ovSurf = (Surface) sOverlay[1];
             if (ovSurf == null) log("overlay unavailable -> running offscreen (no visible output)");
         }
         String dumpPath = (dumpFrame >= 0) ? (outDir + "/rt_dump.ppm") : null;
-        int rc = nativeInit(ovSurf, w, h, mode, vflip, dumpPath, dumpFrame);
+        int rc = nativeInit(ovSurf, w, h, 0, vflip, dumpPath, dumpFrame, impMode, presMode);
         if (rc != 0) { log("nativeInit failed rc=" + rc); System.exit(2); }
 
-        final ImageReader fReader = reader;
+        final ImageReader fReader = sReader;
         final int fMaxFrames = maxFrames, fStatsEvery = statsEvery;
         final double fSeconds = seconds;
-        final long[] lat = new long[200000];
-        final long[] age = new long[200000];
-        final int[] nFrames = {0};
-        final long[] tStart = {SystemClock.uptimeMillis()};
+        sTStart = SystemClock.uptimeMillis();
         Thread worker = new Thread(new Runnable() {
             public void run() {
-                long deadline = tStart[0] + (long) (fSeconds * 1000.0);
+                long deadline = sTStart + (long) (fSeconds * 1000.0);
                 while (SystemClock.uptimeMillis() < deadline) {
-                    if (fMaxFrames > 0 && nFrames[0] >= fMaxFrames) break;
+                    int done; synchronized (sLock) { done = sNFrames; }
+                    if (fMaxFrames > 0 && done >= fMaxFrames) break;
                     Image img = null;
                     try { img = fReader.acquireLatestImage(); } catch (Throwable t) { log("acquireLatestImage: " + chain(t)); break; }
                     if (img == null) { try { Thread.sleep(2); } catch (InterruptedException ignored) {} continue; }
-                    int idx = nFrames[0];
+                    int idx = done;
                     try {
                         HardwareBuffer hb = img.getHardwareBuffer();
                         long ts = img.getTimestamp();
                         long r = (hb != null) ? nativeFrame(hb, ts, idx) : -9;
                         if (hb != null) hb.close();
                         if (r >= 0) {
-                            if (idx < lat.length) { lat[idx] = r; age[idx] = (SystemClock.uptimeMillis() * 1000L) - (ts / 1000L); }
-                            nFrames[0] = idx + 1;
+                            if (idx < sLat.length) {
+                                sLat[idx] = r;
+                                sAge[idx] = (SystemClock.uptimeMillis() * 1000L) - (ts / 1000L);
+                            }
+                            synchronized (sLock) { sNFrames = idx + 1; }
                         } else if (idx < 3) {
                             log("frame " + idx + ": nativeFrame rc=" + r);
                         }
                     } catch (Throwable t) { log("frame " + idx + " failed: " + chain(t)); break; }
                     finally { img.close(); }
-                    if (fStatsEvery > 0 && nFrames[0] > 0 && nFrames[0] % fStatsEvery == 0) {
-                        double el = (SystemClock.uptimeMillis() - tStart[0]) / 1000.0;
-                        log(String.format("stats @%d frames: fps=%.1f draw p50=%.2fms p95=%.2fms  age p50=%.2fms",
-                                nFrames[0], nFrames[0] / el, pct(lat, Math.min(nFrames[0], lat.length), 0.5) / 1000.0,
-                                pct(lat, Math.min(nFrames[0], lat.length), 0.95) / 1000.0,
-                                pct(age, Math.min(nFrames[0], age.length), 0.5) / 1000.0));
+                    if (fStatsEvery > 0) {
+                        int now; synchronized (sLock) { now = sNFrames; }
+                        if (now > 0 && now % fStatsEvery == 0 && now == idx + 1) printStats("stats @" + now);
                     }
                 }
             }
         }, "cfss-rt-loop");
         worker.setDaemon(true);
         worker.start();
-        long waitMs = (long) (seconds * 1000.0) + 1500;
-        if (maxFrames > 0) waitMs = Math.min(waitMs, 60000);
-        if (g_looperMine && Looper.getMainLooper() != null) {
-            /* drain the main looper (display callbacks need it) until a posted quitSafely */
-            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-                public void run() { try { Looper.myLooper().quitSafely(); } catch (Throwable t) { log("quitSafely: " + chain(t)); } }
-            }, waitMs);
-            try { Looper.loop(); } catch (Throwable t) { log("looper: " + chain(t)); }
-        }
-        try { worker.join(g_looperMine ? 3000 : waitMs); } catch (InterruptedException ignored) {}
 
-        int n = nFrames[0];
-        double el = (SystemClock.uptimeMillis() - tStart[0]) / 1000.0;
-        int[] fc = new int[5];
-        nativeGetFailCounts(fc);
-        log(String.format("summary: frames=%d elapsed=%.1fs fps=%.1f draw_avg=%.2fms p50=%.2fms p95=%.2fms p99=%.2fms  age_p50=%.2fms age_p95=%.2fms",
-                n, el, n / el, avg(lat, n) / 1000.0, pct(lat, n, 0.5) / 1000.0, pct(lat, n, 0.95) / 1000.0, pct(lat, n, 0.99) / 1000.0,
-                pct(age, n, 0.5) / 1000.0, pct(age, n, 0.95) / 1000.0));
-        log("native failures: hb=" + fc[0] + " clientbuf=" + fc[1] + " eglImage=" + fc[2] + " texImage=" + fc[3] + " glErr=" + fc[4]);
-        nativeClose();
-        try { vd.release(); } catch (Throwable t) { log("vd.release: " + chain(t)); }
-        try { reader.close(); } catch (Throwable t) { log("reader.close: " + chain(t)); }
-        teardownOverlay(ov);
-        log("done, frames=" + n);
-        System.exit(n > 0 ? 0 : 2);
-    }
-
-    private static double avg(long[] a, int n) {
-        if (n <= 0) return 0;
-        double s = 0; int m = Math.min(n, a.length);
-        for (int i = 0; i < m; i++) s += a[i];
-        return s / m;
+        /* Finisher: join the worker, print summary + failure counters, clean up, exit.
+         * (main() stays in Looper.loop() to keep draining the main looper for display
+         *  callbacks; it never returns, and we do NOT try quitSafely on API 34+.) */
+        final int waitMs = (int) Math.max(120000.0, seconds * 1000.0 + 15000.0);
+        Thread finisher = new Thread(new Runnable() {
+            public void run() {
+                try { worker.join(); } catch (InterruptedException ignored) {}
+                finishAndExit(waitMs);
+            }
+        }, "cfss-rt-finisher");
+        finisher.setDaemon(false);
+        finisher.start();
+        log("entering main Looper.loop() (finisher thread will print the summary and System.exit)");
+        Looper.loop();
     }
 }

@@ -774,3 +774,41 @@ $M/cfss_rt --seconds 10 --stats-every 60        # 看 fps / draw p50 / age p50�
 | `README.md` | 本章 + 目录 |
 
 版本号仍 `0.0.6`；`backend.sh` 契约、`models/*.bin` 的 graph/I/O 名不变。`qnn_runner`/`cfss_offline`/`cfss_gpu` 与 r6b 字节相同。
+
+---
+
+## 第八轮（r8）：cfss_rt 退出修复 / 覆盖层呈现双路径 / dump 修复
+
+针对第七轮设备实测的三项必修（A 主线程 quitSafely 被禁 → 不退出；B overlay `eglSwapBuffers` 0x300d；C `--dump-frame` 全黑）：
+
+### 1. 修复 A：退出与 summary（`build/rt/CfssRt.java`）
+- 删除主线程 `quitSafely()`；`main()` 在启动采集 worker 后进入 `Looper.loop()`（只负责 drain 主 looper 的显示回调），由独立的 **finisher 线程** `worker.join()` 后打印 `summary:` 与 `native failures: ...`、做清理并 `System.exit(0/2)`，进程一定会退出。
+- `ensureMainLooper()` 加 `g_looperMine` 幂等标志，`systemContext()` 内不再重复 prepare（日志不再出现 `Only one Looper...`）。
+- 新增 `--stats-file <path>`：stats 行和 summary/failures 行同时追加写入该文件。
+
+### 2. 修复 B：覆盖层呈现（EGL swap 失败自动降级）
+- 窗口 EGL surface 改用**独立的 `EGL_WINDOW_BIT` config**（不再和 pbuffer 配置混用）；创建前 `ANativeWindow_setBuffersGeometry(win, w, h, WINDOW_FORMAT_RGBA_8888)`；Transaction 里追加反射 `setBufferSize` / `setGeometry(Rect,Rect,0)`；创建前清空 EGL sticky error 再建窗口 surface。
+- 渲染始终画进 **RGBA8 FBO**；present 有两条路径：
+  - `swap`（默认先试）：`glBlitFramebuffer(FBO → 默认 FB)` → `eglSwapBuffers`（失败时打印新的 `eglGetError()`）；
+  - `lock`（自动降级）：销毁窗口 EGL surface 回到 pbuffer 上下文，`glReadPixels` → `ANativeWindow_lock / unlockAndPost`（`--present lock` 可强制）。
+- `--present auto|swap|lock`（默认 auto：swap 失败自动切 lock，并打印 `present: eglSwapBuffers failed -> switching to ANativeWindow_lock/unlockAndPost`）；`native failures` 里 `swapSwitched` 标记是否发生切换。
+
+### 3. 修复 C：`--dump-frame`（离屏也能 dump）
+- 像素统一先画进 FBO，dump 一律从该 FBO `glReadPixels` 写出 `rt_dump.ppm`，并打印抽样 `sum/nonzero` 自检（`dump frame N: sampling sum=... nonzero=...`），无论 overlay none/layer、swap/lock 都可用。
+- 新增 `--import auto|egl|cpu`（默认 auto）：先走 EGLImage 导入（`samplerExternalOES`），若 `AHardwareBuffer_fromHardwareBuffer` / `eglGetNativeClientBufferANDROID` / `eglCreateImageKHR` / `glEGLImageTargetTexture2DOES` 任一步失败或 GL 报错，**自动切到 CPU 导入**：`AHardwareBuffer_lock(CPU_READ_OFTEN)` → `glTexSubImage2D` 到 `GL_TEXTURE_2D`（`sampler2D` 程序），并打印 `import: EGLImage path failed (rc=..) -> switching to CPU import`。`nativeGetFailCounts` 扩为 9 个计数（hb/clientbuf/eglImage/tex/swap/lock/lockpost/importSwitched/swapSwitched）。
+
+### 4. 第九轮候选（本轮未做）
+- 若 lock 呈现正常且 dump 正确：接 `flow_mem` / `sr_mem`（已实测 6.3ms / 1.9ms）到 `cfss_rt` 做 warp_blend + sr_lite；读 `plugins/<pkg>/hud_masks.json`。
+
+### 5. 设备验证命令
+```sh
+M=/data/adb/modules/cfss_universal/backends/qcom_npu
+# A+C 离屏：应正常退出并打出 summary
+$M/cfss_rt --seconds 5 --overlay none --dump-frame 30 --out /data/local/tmp/rt
+echo "exit=$?"; ls -l /data/local/tmp/rt/rt_dump.ppm
+# B 覆盖层：swap 失败会自动切 lock 并给出 failures 行
+$M/cfss_rt --seconds 10 --stats-every 60 --stats-file /data/local/tmp/rt_stats.txt --dump-frame 30 --out /data/local/tmp/rt
+# 强制 CPU 导入 / 强制 lock 交叉验证
+$M/cfss_rt --seconds 5 --overlay none --import cpu --present lock --dump-frame 10 --out /data/local/tmp/rt
+```
+产物：`cfss_rt`（wrapper，未变）、`cfss_rt.jar` 10137 B md5 c9bf32ce97e3c02aaa89dea4ac592fd1、`libcfss_rt.so` 21408 B md5 6051f124b1315906a6503000ab1b5d02。
