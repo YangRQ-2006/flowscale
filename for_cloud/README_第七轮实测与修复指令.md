@@ -1,55 +1,58 @@
-# r6b 实测结果与下一步指令（设备侧 → 编译 Agent）
+# 第七轮（r7）实测结果与第八轮修复指令（设备侧 → 编译 Agent）
 
-来源：`Doubao/wxpt_qnn_htp_v81_r6b.zip`（08:54）。与 r6 比只有 `cfss_capture.jar` + README 变了，已部署验证。
+来源：`Doubao/wxpt_qnn_htp_v81_r7.zip`（11:40）。已部署：`cfss_capture.jar`(新)、`cfss_rt`、`cfss_rt.jar`、`libcfss_rt.so`。
 
-## 1. ✅ 大突破：systemContext + VirtualDisplay 打通了
+## 1. ✅ cfss_rt stage 0：管线真的跑起来了
+
+`--overlay none --seconds 10 --dump-frame 30 --stats-every 10`：
+```
+VirtualDisplay id=15 (AUTO_MIRROR) | EGL 1.5 | Adreno 840 | GLES 3.2
+stats @240 frames: fps=60.7 draw p50=0.68ms p95=1.39ms age p50=4.12ms
+```
+- fps 33–38（前 100 帧）→ 60.7 稳态；draw p50 0.68–0.95ms；帧龄 3.4–4.7ms
+- 10 秒 370+ 帧；HardwareBuffer → EGLImage → OES 纹理 → GL 全链 OK
+
+## 2. ❌ 必修 A：主线程 quitSafely 抛异常 → 进程永不退出（summary 打不出来）
 
 ```
-[CfssCapture] Looper.prepareMainLooper() ok
-[CfssCapture] systemContext: ActivityThread.systemMain() ok
-[CfssCapture] systemContext: ActivityThread.getSystemContext() ok (android.app.ContextImpl)
-[CfssCapture] vdisplay A: DisplayManager.createVirtualDisplay ok
-[CfssCapture] vdisplay A: VirtualDisplay id=11
-[CfssCapture] vdisplay A: frames=6 firstFrameAfterMs=62..86
+[CfssRt] Looper.prepareMainLooper() ok
+[CfssRt] prepareMainLooper: java.lang.RuntimeException: Only one Looper may be created per thread
+[CfssRt] quitSafely: java.lang.IllegalStateException: Main thread not allowed to quit.
 ```
-- 镜像帧**真实、连续**（6 帧/窗口），且内容与 screencap 一致（12 个色带均值的相关性很高，见 §2）
-- 帧格式：1220×2656 RGBA_8888，rowStride=5120，pixelStride=4
+- `main()` 已经 `ensureMainLooper()` 成功；`systemContext()` 里**又调了一次** `ensureMainLooper()` → 抛异常（无害但日志脏）
+- **致命**：API 34+ 主线程不允许 `quitSafely()` → `Looper.loop()` 永不返回 → `--seconds` 到点也不退出，被外层 timeout 杀死（exit=143），
+  `summary:` 行永远打印不出来（所以看不到 `native failures: hb= clientbuf= eglImage= texImage= glErr=`）
+- **改法**：worker 结束后在 worker 线程里直接 `System.exit(0/2)`（或 main 里 `postDelayed(()->System.exit(0), waitMs)`），
+  不要用 `quitSafely()` 结束主 looper；`systemContext()` 里去掉重复 `ensureMainLooper()`
 
-## 2. ⚠️ 两个必须知道的前提
+## 3. ❌ 必修 B：overlay 模式 eglSwapBuffers 0x300d（EGL_BAD_SURFACE）
 
-1. **屏幕必须 Awake**。Doze（息屏）时 `createVirtualDisplay` 仍 ok 但 `frames=0`（第一轮就踩了这个坑）。
-   建议：探针/实时管线先判断 `PowerManager.isInteractive()`（或 `dumpsys power` 的 Wakefulness），
-   息屏直接跳过且不要误报“镜像不可用”。
-2. **`reportFramePixels` 的 `meanLuma=-1 maxLuma=0 (BLACK)` 是 bug**：
-   `writePpm()` 先把 ByteBuffer `position(y*rowStride)` + `get` 读到尾，随后 `reportFramePixels` 再
-   `buf.remaining()` 只剩几字节 → `samples=0` → mean=-1。
-   修法：`reportFramePixels` 里 `ByteBuffer b = buf.duplicate(); b.position(0);` 或先统计再写盘。
-   （实际帧 `vd5.ppm` 抽样 mean≈160–226、97.9% 非零，**不是黑帧**。）
+```
+overlay SurfaceControl built: Surface(name=cfss-rt-overlay#40890)
+overlay Surface(SurfaceControl) ok isValid=true
+overlay Transaction show/setLayer(0x40000000)/setPosition/apply ok
+EGL surface window(overlay) 1220x2656
+eglSwapBuffers failed 0x300d
+```
+SurfaceFlinger 里层真的存在：`RequestedLayerState{cfss-rt-overlay#40890 z=1073741824}` + `[BBQ] cfss-rt-overlay#40890#40891` + `Display 18 name=cfss-rt-vd`。
+但 `eglSwapBuffers` 报 EGL_BAD_SURFACE。建议排查：
+1. SurfaceControl.Builder 建出的层给 EGL 用之前可能需要 `setBufferSize(w,h)` 生效（已调用）——确认 `Transaction.setBufferSize` 与 `setGeometry` 也设了；
+2. 可能需要 `SurfaceControl.Builder.setTrustedOverlay()` 或 `setColorLayer()`；或给 Surface 前先 `native_window_set_buffers_format(window, WINDOW_FORMAT_RGBA_8888)` / `set_buffers_geometry`；
+3. EGL config 的 `EGL_SURFACE_TYPE` 里 window 位是否真的拿了 window-capable config（现在 cfg 同时含 PBUFFER|WINDOW）；
+4. 或者换一条更稳的路：把帧画进一个 FBO，再 `EGLImage` 共享 / 用 `SurfaceTexture` 的 Surface 走 GL → 覆盖层用 `SurfaceView`。
+**验收**：`overlay=layer` 模式 `eglSwapBuffers` 不再报错，屏幕上看得到回显（也不黑）。
 
-## 3. ❌ SurfaceTexture 路径 0 回调
+## 4. ❌ 必修 C：`--dump-frame` 输出全黑
 
-`vdisplay B: onFrameAvailable count=0` —— ImageReader 有 6 帧，SurfaceTexture 一条回调都没有。
-建议：
-- `st.setDefaultBufferSize(width, height)`；
-- `new SurfaceTexture(0)`（单缓冲会丢帧）；
-- listener 的 Handler 用 `HandlerThread` 并在主 looper 里 drain 正常（现在主 looper 已在 loop）；
-- 若还不行就**放弃 B 路径**：ImageReader 的 `Image.getHardwareBuffer()` 已经能直接做 EGLImage/GL 纹理，够用。
+- `rt_dump.ppm` 1220×2656 写出来了但全 0；当时屏幕是亮的（screencap mean 147.8 / 100% 非零）。
+- 怀疑：离屏 pbuffer 上下文里 `GL_TEXTURE_EXTERNAL_OES` 采不到 EGLImage（ExternalOES 通常要 window surface），
+  或 `glReadPixels` 前绑定错了 FBO。
+- 期望：`--overlay none` 也能正确 dump；测试时可以让 `--dump-frame N` 在 overlay 模式下也 dump（读回 overlay 的 FBO？）。
 
-## 4. 下一步（P2 实时化最小闭环）——按这个顺序做
+## 5. ✅ 其它
+- `PowerManager.isInteractive` 检查生效（Doze 时 `screen is OFF (Doze) ... exit 3`；这次真实触发过）
 
-1. **取 HardwareBuffer 入 GL**：`Image.getHardwareBuffer()` → `EGLImageKHR` → `glEGLImageTargetTexture2DOES`
-   → 直接作为 `cfss_gpu` 的输入纹理（可复用 `warp_blend.frag`/`sr_lite.frag`）。
-2. **覆盖层回显（先 blit 不做处理）**：root 下 `SurfaceControl.createLayer` 挂到 display 之上
-   （或用 `WindowManager.addView(TYPE_APPLICATION_OVERLAY)` + `appops set SYSTEM_ALERT_WINDOW allow`），
-   确认：延迟、触摸穿透（`FLAG_NOT_TOUCHABLE`）、旋转、退出清理、Doze 行为。
-3. **串起管线**：VirtualDisplay 帧 → GPU warp_blend（NPU flow via `flow_mem`）→ sr_lite → 覆盖层；
-   `sr_mem`/`flow_mem` 已实测 1.9ms / 6ms 可用。
-4. 帧节奏：120Hz 输出（模块已锁 `modeId 1 / renderFrameRate 120`），按源帧 rate 选 2×/3×。
-
-## 5. 设备一侧现状（供参考）
-
-- 120Hz 锁：`peak/min/miui_refresh_rate=120`、`set-user-preferred-display-mode 1220 2656 120.0 0`、
-  模块 `FORCE_HIGH_REFRESH=1`（core.sh 已改 restore→pinned）
-- flow: cost-volume（5.2ms NPU via flow_mem ~6.3ms total）；SR 1.05ms；GPU warp 2–3ms
-- cfss_offline 8 帧 seq8：psnr_gain_ref_avg +1.533 dB（r6）
-- `tf`：测试期间把 `screen_off_timeout` 改成 1800000，测完会还原
+## 6. 下一轮（第八轮）希望
+1. 修 A、B、C 三个（A 最关键：能优雅退出并打印 summary/失败计数）
+2. 若 B 通：接 `flow_mem`/`sr_mem` 到 `cfss_rt`（已实测 6.3ms / 1.9ms）做 warp_blend + sr_lite
+3. 若都通：加 `--stats-file` / HUD 掩码读取（`plugins/<pkg>/hud_masks.json`）
