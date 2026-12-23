@@ -49,3 +49,10 @@ done, frames=572 -> exit 0
    CFSS_FRAME_GEN / CFSS_SUPER_RES_TIER / CFSS_HUD_MASKS / CFSS_REFRESH_RATE`。
 4. 建议先做 **sr_lite only**（GPU shader 2× 超分，不依赖 NPU）作为第一条“看得见”的增强，再加 flow+warp_blend。
 5. 日志/统计：把 `cfss_rt` 的 stats 也写进 `data/log/`（或 `--stats-file` 用模块路径）便于 `collect_logs.sh` 收集。
+
+## 4. overlay 回显确认（亮屏补测）— ✅ 通了，但默认要 vflip=1
+
+- `--overlay layer`（默认 vflip=0）→ 屏幕显示镜像但**上下翻转**；
+- 加 `--vflip 1` → 画面正常（与屏幕一致）：
+  `summary: frames=317 fps=39.6 draw_avg=5.26ms p50=4.83ms p95=8.09ms age_p50=7.54ms`
+- **请把 `--vflip` 默认改 1**（ExternalOES 的 v 方向），或在启动日志里给提示。

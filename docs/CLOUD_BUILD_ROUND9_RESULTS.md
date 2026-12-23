@@ -40,3 +40,17 @@ native failures: ... swap=0 lock=0 lockpost=0 swapSwitched=0
 - ✅ 三件基础设施都 OK：VirtualDisplay 镜像 / HardwareBuffer → GL / overlay 呈现（swap）
 - → **下一步把 `flow_mem`（6.3ms）+ `sr_mem`（1.9ms）接进 `cfss_rt`**，在 shader 里做 warp_blend（+sr_lite），
   读 `plugins/<pkg>/hud_masks.json`；再挂上 module 的 app 前台生命周期（现在 cfss_rt 是手动跑的）。
+
+## 5. overlay 回显屏幕确认（17:33 亮屏后补测）
+
+`cfss_rt --seconds 8 --overlay layer`（默认 vflip=0）运行中 screencap：
+- **屏幕被覆盖层显示镜像画面，但上下（V）翻转**（截图里抖音界面倒着/镜像）→ 说明 ExternalOES 采样行序要翻 v。
+- 加 `--vflip 1` 后：**画面正常（与真实屏幕一致，非镜像）** ✅
+  ```
+  summary: frames=317 elapsed=8.0s fps=39.6 draw_avg=5.26ms p50=4.83ms p95=8.09ms age_p50=7.54ms age_p95=12.13ms
+  native failures: hb=0 clientbuf=0 eglImage=0 tex=0 swap=0 lock=0 lockpost=0 importSwitched=0 swapSwitched=0
+  ```
+- **默认值建议 vflip=1**（或把 `--vflip` 默认改为 1 / 在日志里提示 "if upside-down use --vflip 1"）。
+
+**结论：stage 0（VirtualDisplay 镜像 → HardwareBuffer → EGLImage → GL → overlay）全链路通了，屏幕能看到实时镜像。**
+下一步（第十轮）：接 flow_mem/sr_mem → warp_blend/sr_lite → HUD 掩码 → 接入 service 生命周期。
