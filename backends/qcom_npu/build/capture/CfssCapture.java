@@ -49,6 +49,7 @@ import android.media.Image;
 import android.media.ImageReader;
 import android.os.Build;
 import android.os.SystemClock;
+import android.os.Looper;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.view.Display;
@@ -119,17 +120,181 @@ public class CfssCapture {
         return null;
     }
 
+    /* ---- system context, three routes, every failure logged with its cause chain ----
+     * Under app_process there is no ActivityThread yet, and ActivityThread.systemMain()
+     * *assumes* the main looper is already prepared (ActivityThread.main() normally does
+     * Looper.prepareMainLooper() first).  So the order is: prepareMainLooper() -> systemMain()
+     * -> getSystemContext()/getSystemUiContext(), and as a last resort the package-private
+     * ContextImpl.createSystemContext(ActivityThread). */
+    private static Object g_sysCtx = null;
+    private static boolean g_sysCtxTried = false;
+    private static boolean g_looperReady = false;
+    /** true when THIS process prepared the main looper (so nobody is draining it yet) */
+    private static boolean g_looperPreparedByUs = false;
+
+    private static void ensureMainLooper() {
+        if (g_looperReady) return;
+        g_looperReady = true;
+        try {
+            Looper.prepareMainLooper();
+            g_looperPreparedByUs = true;
+            log("Looper.prepareMainLooper() ok");
+        } catch (Throwable t) {
+            /* already prepared is fine and expected if something beat us to it */
+            log("Looper.prepareMainLooper(): " + chain(t));
+        }
+    }
+
+    private static Object contextFromThread(Object thr) {
+        for (String n : new String[]{"getSystemContext", "getSystemUiContext"}) {
+            try {
+                Object c = call(thr, n, new Class<?>[0]);
+                if (c != null) { log("systemContext: ActivityThread." + n + "() ok (" + c.getClass().getName() + ")"); return c; }
+                dbg("ActivityThread." + n + "() -> null");
+            } catch (Throwable t) {
+                dbg("ActivityThread." + n + "(): " + chain(t));
+            }
+        }
+        /* ContextImpl.createSystemContext(ActivityThread) bypasses the ActivityThread getters */
+        try {
+            Class<?> ci = Class.forName("android.app.ContextImpl");
+            Object c = callStatic(ci, "createSystemContext", new Class<?>[]{Class.forName("android.app.ActivityThread")}, thr);
+            if (c != null) { log("systemContext: ContextImpl.createSystemContext(ActivityThread) ok"); return c; }
+        } catch (Throwable t) {
+            log("systemContext: ContextImpl.createSystemContext failed: " + chain(t));
+        }
+        return null;
+    }
+
     private static Object systemContext() {
+        if (g_sysCtxTried) return g_sysCtx;
+        g_sysCtxTried = true;
         try {
             Class<?> at = Class.forName("android.app.ActivityThread");
-            Object thr = callStatic(at, "currentActivityThread", new Class<?>[0]);
-            if (thr == null) thr = callStatic(at, "systemMain", new Class<?>[0]);
-            if (thr == null) return null;
-            return call(thr, "getSystemContext", new Class<?>[0]);
+            Object thr = null;
+            /* 1) a thread that is already attached (rare under app_process, normal in-app) */
+            try {
+                thr = callStatic(at, "currentActivityThread", new Class<?>[0]);
+                if (thr != null) log("systemContext: ActivityThread.currentActivityThread() ok");
+            } catch (Throwable t) {
+                dbg("ActivityThread.currentActivityThread(): " + chain(t));
+            }
+            if (thr == null) {
+                /* 2) prepare the main looper FIRST, then systemMain() */
+                ensureMainLooper();
+                try {
+                    thr = callStatic(at, "systemMain", new Class<?>[0]);
+                    log("systemContext: ActivityThread.systemMain() " + (thr == null ? "-> null" : "ok"));
+                } catch (Throwable t) {
+                    log("systemContext: ActivityThread.systemMain() failed: " + chain(t));
+                }
+            }
+            if (thr != null) {
+                Object c = contextFromThread(thr);
+                if (c != null) { g_sysCtx = c; return c; }
+            } else {
+                log("systemContext: no ActivityThread instance, cannot reach a system context");
+            }
         } catch (Throwable t) {
-            log("systemContext failed: " + t);
-            return null;
+            log("systemContext failed: " + chain(t));
         }
+        return null;
+    }
+
+    /* ---- createVirtualDisplay: public DisplayManager first, then DisplayManagerGlobal ---- */
+    private static Object buildVirtualDisplayConfig(String name, int w, int h, int dpi, Surface surf) throws Exception {
+        Class<?> b = Class.forName("android.hardware.display.VirtualDisplayConfig$Builder");
+        Constructor<?> ctor = b.getDeclaredConstructor(String.class, int.class, int.class, int.class);
+        ctor.setAccessible(true);
+        Object o = ctor.newInstance(name, Integer.valueOf(w), Integer.valueOf(h), Integer.valueOf(dpi));
+        try {
+            Method setSurface = b.getDeclaredMethod("setSurface", Surface.class);
+            setSurface.setAccessible(true);
+            setSurface.invoke(o, surf);
+        } catch (Throwable t) { dbg("VirtualDisplayConfig.setSurface: " + chain(t)); }
+        try {
+            Method setFlags = b.getDeclaredMethod("setFlags", int.class);
+            setFlags.setAccessible(true);
+            setFlags.invoke(o, Integer.valueOf(VD_AUTO_MIRROR));
+        } catch (Throwable t) { dbg("VirtualDisplayConfig.setFlags: " + chain(t)); }
+        Method build = b.getDeclaredMethod("build");
+        build.setAccessible(true);
+        return build.invoke(o);
+    }
+
+    /* Fill an arbitrary DisplayManagerGlobal.createVirtualDisplay(..) signature.
+     * The int slots are positional: width, height, densityDpi, flags (the historical order). */
+    private static Object[] fillVdArgs(Class<?>[] pt, Object ctx, String name, int w, int h, int dpi,
+                                       Surface surf, Handler handler) throws Exception {
+        Object[] a = new Object[pt.length];
+        int[] iv = {w, h, dpi, VD_AUTO_MIRROR, 0, 0};
+        int ik = 0;
+        for (int i = 0; i < pt.length; i++) {
+            Class<?> c = pt[i];
+            if (c == Context.class) a[i] = ctx;
+            else if (c == Surface.class) a[i] = surf;
+            else if (c == Handler.class) a[i] = handler;
+            else if (c == String.class) a[i] = name;
+            else if (c == int.class) { if (ik >= iv.length) return null; a[i] = Integer.valueOf(iv[ik++]); }
+            else if (c == long.class) a[i] = Long.valueOf(0L);
+            else if (c == boolean.class) a[i] = Boolean.FALSE;
+            else if (c.getName().equals("android.media.projection.MediaProjection")) a[i] = null;
+            else if (c.getName().equals("android.hardware.display.VirtualDisplay$Callback")) a[i] = null;
+            else if (c.getName().equals("android.hardware.display.VirtualDisplayConfig"))
+                a[i] = buildVirtualDisplayConfig(name, w, h, dpi, surf);
+            else if (c.getName().equals("android.os.IBinder")) a[i] = null;
+            else return null;   /* unknown parameter: give up on this overload */
+        }
+        return a;
+    }
+
+    private static VirtualDisplay createVirtualDisplayAny(String tag, Object ctx, String name, int w, int h,
+                                                          int dpi, Surface surf, Handler handler) {
+        if (ctx instanceof Context) {
+            try {
+                DisplayManager dm = (DisplayManager) ((Context) ctx).getSystemService(Context.DISPLAY_SERVICE);
+                if (dm != null) {
+                    VirtualDisplay vd = dm.createVirtualDisplay(name, w, h, dpi, surf, VD_AUTO_MIRROR);
+                    log(tag + ": DisplayManager.createVirtualDisplay ok");
+                    return vd;
+                }
+                log(tag + ": getSystemService(DISPLAY_SERVICE) -> null");
+            } catch (Throwable t) {
+                log(tag + ": DisplayManager.createVirtualDisplay failed: " + chain(t));
+            }
+        } else {
+            log(tag + ": no Context, skipping public DisplayManager path");
+        }
+        try {
+            Class<?> dmg = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Object g = callStatic(dmg, "getInstance", new Class<?>[0]);
+            if (g == null) { log(tag + ": DisplayManagerGlobal.getInstance() -> null"); return null; }
+            List<Method> cands = new ArrayList<Method>();
+            for (Method m : dmg.getDeclaredMethods())
+                if (m.getName().equals("createVirtualDisplay")) cands.add(m);
+            Collections.sort(cands, new Comparator<Method>() {
+                public int compare(Method x, Method y) { return x.getParameterTypes().length - y.getParameterTypes().length; }
+            });
+            log(tag + ": DisplayManagerGlobal.createVirtualDisplay overloads=" + cands.size());
+            for (Method m : cands) {
+                try {
+                    m.setAccessible(true);
+                    Object[] args = fillVdArgs(m.getParameterTypes(), ctx, name, w, h, dpi, surf, handler);
+                    if (args == null) { dbg(tag + ": skip unsupported overload " + m); continue; }
+                    Object r = m.invoke(g, args);
+                    if (r instanceof VirtualDisplay) {
+                        log(tag + ": DisplayManagerGlobal.createVirtualDisplay ok via " + m.getParameterCount() + " args");
+                        return (VirtualDisplay) r;
+                    }
+                    log(tag + ": " + m.getParameterCount() + "-arg overload -> " + (r == null ? "null" : r.getClass().getName()));
+                } catch (Throwable t) {
+                    log(tag + ": DisplayManagerGlobal overload(" + m.getParameterCount() + ") failed: " + chain(t));
+                }
+            }
+        } catch (Throwable t) {
+            log(tag + ": DisplayManagerGlobal path failed: " + chain(t));
+        }
+        return null;
     }
 
     private static int[] displaySizeViaPublicApi() {
@@ -646,19 +811,53 @@ public class CfssCapture {
         } catch (Throwable t) { log(tag + " pixel read failed: " + t); }
     }
 
-    private static int probeVirtualDisplay(String out, int waitMs, int width, int height) {
+    /* Wrapper: the system context / ActivityThread.systemMain() handshake must run on the
+     * main thread, and once we have prepared the main looper somebody has to drain it or the
+     * display callbacks (onDisplayAdded / display state) silently never arrive.  So: prepare +
+     * systemMain on the main thread, run the polling on a worker thread, and let the main
+     * thread sit in Looper.loop() until a posted quitSafely() fires. */
+    private static int probeVirtualDisplay(final String out, final int waitMs, final int width, final int height) {
+        systemContext();                       /* must happen on the main thread, caches ctx */
+        if (!g_looperPreparedByUs) {
+            log("vdisplay: main looper was not prepared by us, running probe inline");
+            return probeVirtualDisplayBody(out, waitMs, width, height);
+        }
+        final int[] rc = {0};
+        Thread worker = new Thread(new Runnable() {
+            public void run() { rc[0] = probeVirtualDisplayBody(out, waitMs, width, height); }
+        }, "cfss-vd-probe");
+        worker.setDaemon(true);
+        worker.start();
+        long drainMs = (long) Math.max(waitMs, 1500) + 5000L;
+        log("vdisplay: draining the main looper for " + drainMs + " ms (display callbacks need it)");
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            public void run() {
+                try { Looper.myLooper().quitSafely(); }
+                catch (Throwable t) { log("main looper quitSafely: " + chain(t)); }
+            }
+        }, drainMs);
+        try { Looper.loop(); }
+        catch (Throwable t) { log("main looper drain ended: " + chain(t)); }
+        try { worker.join(3000); } catch (InterruptedException ignored) {}
+        return rc[0];
+    }
+
+    private static int probeVirtualDisplayBody(String out, int waitMs, int width, int height) {
         int saved = 0;
         ImageReader reader = null;
         VirtualDisplay vd = null;
         HandlerThread ht = null;
         try {
             Object ctxObj = systemContext();
-            if (ctxObj == null) { log("vdisplay: no system context"); return 0; }
-            Context ctx = (Context) ctxObj;
-            DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
-            if (dm == null) { log("vdisplay: no DisplayManager"); return 0; }
+            if (ctxObj == null) log("vdisplay: no system context -- falling back to DisplayManagerGlobal only");
+            else log("vdisplay: context = " + ctxObj.getClass().getName());
             int dpi = 320;
-            try { DisplayMetrics m = ctx.getResources().getDisplayMetrics(); if (m != null && m.densityDpi > 0) dpi = m.densityDpi; } catch (Throwable t) { log("vdisplay: dpi default (" + t + ")"); }
+            if (ctxObj instanceof Context) {
+                try {
+                    DisplayMetrics m = ((Context) ctxObj).getResources().getDisplayMetrics();
+                    if (m != null && m.densityDpi > 0) dpi = m.densityDpi;
+                } catch (Throwable t) { log("vdisplay: dpi default (" + t + ")"); }
+            }
             long deadline = SystemClock.uptimeMillis() + Math.max(waitMs, 1500);
 
             /* ---- A: ImageReader surface ---- */
@@ -667,12 +866,8 @@ public class CfssCapture {
             ht.start();
             Handler handler = new Handler(ht.getLooper());
             reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3);
-            try {
-                vd = dm.createVirtualDisplay("cfss-vd-probe", width, height, dpi, reader.getSurface(), VD_AUTO_MIRROR);
-                log("vdisplay A: DisplayManager.createVirtualDisplay -> " + (vd == null ? "null" : vd.getClass().getName() + " id=" + vd.getDisplay().getDisplayId()));
-            } catch (Throwable t) {
-                log("vdisplay A: createVirtualDisplay failed: " + chain(t));
-            }
+            vd = createVirtualDisplayAny("vdisplay A", ctxObj, "cfss-vd-probe", width, height, dpi, reader.getSurface(), handler);
+            if (vd != null) log("vdisplay A: VirtualDisplay id=" + vd.getDisplay().getDisplayId());
             if (vd != null) {
                 int frames = 0; long firstMs = -1; long t0 = SystemClock.uptimeMillis();
                 while (SystemClock.uptimeMillis() < deadline && frames < 6) {
@@ -712,12 +907,8 @@ public class CfssCapture {
                 }
             }, handler);
             Surface stSurf = new Surface(st);
-            try {
-                vd = dm.createVirtualDisplay("cfss-vd-st-probe", width, height, dpi, stSurf, VD_AUTO_MIRROR);
-                log("vdisplay B: DisplayManager.createVirtualDisplay -> " + (vd == null ? "null" : "id=" + vd.getDisplay().getDisplayId()));
-            } catch (Throwable t) {
-                log("vdisplay B: createVirtualDisplay failed: " + chain(t));
-            }
+            vd = createVirtualDisplayAny("vdisplay B", ctxObj, "cfss-vd-st-probe", width, height, dpi, stSurf, handler);
+            if (vd != null) log("vdisplay B: VirtualDisplay id=" + vd.getDisplay().getDisplayId());
             long endB = SystemClock.uptimeMillis() + Math.min(Math.max(waitMs, 1500), 4000);
             while (SystemClock.uptimeMillis() < endB && cbCount[0] < 6) Thread.sleep(30);
             log("vdisplay B: onFrameAvailable count=" + cbCount[0] + " firstCallbackAfterMs=" + cbFirstMs[0]

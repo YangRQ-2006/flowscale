@@ -637,6 +637,12 @@ frames [1,6,128,256]  (prev RGB | next RGB, 与之前相同)
 ### 3. `cfss_capture.jar`：auto 只走 screencap + VirtualDisplay 镜像可行性探针
 
 - **`--method auto` 现在只做 `screencap`**：不再先试 hidden 的 `SurfaceControl.screenshot`（0 candidates）和 `ScreenCapture.captureDisplay`（无 display token），省掉每帧 ~200 ms 的 `NoSuchMethodException` 异常开销；启动日志写 `auto: screencap only (hidden screenshot / screencapture / mirror disabled; use --method screenshot|screencapture|mirror to force)`。hidden 三条路径代码保留，只有显式 `--method screenshot|screencapture|mirror` 才会跑。
+- **system context 三路兜底 + 主 looper 握手**（原先只有 `currentActivityThread → systemMain → getSystemContext`，且失败只打 `toString()`，看不到 cause）：
+  1. 每一层 catch 都改打 `chain(t)`（`ActivityThread.currentActivityThread` / `getSystemContext` / `getSystemUiContext` / `systemMain` / `ContextImpl.createSystemContext` 全都有 cause 链）；
+  2. 先 `Looper.prepareMainLooper()` 再 `ActivityThread.systemMain()`（顺序反了必失败：`systemMain()` 假定主 looper 已就绪，而 `ActivityThread.main()` 平时替我们做这一步）；
+  3. 拿 context 的顺序：`currentActivityThread()` → `systemMain()` 后 `getSystemContext()` → `getSystemUiContext()` → **`ContextImpl.createSystemContext(ActivityThread)`**（绕过 getter，反射调用）。
+  探针本身放到 worker 线程轮询，主线程在 `Looper.loop()` 里等一个 `postDelayed(quitSafely)`——否则我们自己 prepare 的主 looper 没人排空，`onDisplayAdded`/显示状态回调永远收不到，会误判成“拿不到帧”。
+- **`createVirtualDisplay` 两路**：先用公开 `DisplayManager.createVirtualDisplay(name,w,h,dpi,surface,AUTO_MIRROR=16)`；失败（或拿不到 Context）再反射 `DisplayManagerGlobal.getInstance().createVirtualDisplay(...)`，按参数表自动填 `Context / Surface / Handler / String / int(width,height,dpi,flags) / long / boolean / MediaProjection / VirtualDisplay.Callback / VirtualDisplayConfig / IBinder`，`VirtualDisplayConfig` 用其 `Builder(name,w,h,dpi)` + `setSurface/setFlags/build` 现造；所有 overload 逐个试并打 cause。
 - **新增 `--method vdisplay`**（`--debug` 下 auto 跑完 screencap 后也会自动探一次）——用**公开 API** 验证实时化路线是否可行：
   1. `DisplayManager.createVirtualDisplay("cfss-vd-probe", w, h, dpi, ImageReader.getSurface(), 16 /* AUTO_MIRROR */)`（宽高/DPI 取自 `queryDisplaySize()` 与 `DisplayMetrics.densityDpi`）→ 轮询 `ImageReader.acquireLatestImage()`，打印 `frames=<N> firstFrameAfterMs=<t>`，首帧存 `--out` 的 PPM 并打印 `meanLuma / maxLuma`（判是否黑帧）；结束时 `VirtualDisplay.release()`。
   2. 同上换成 `SurfaceTexture` 作为 consumer：只统计 `onFrameAvailable` 回调次数与首帧回调延迟（`onFrameAvailable count=N firstCallbackAfterMs=t`），不需要 GL。
@@ -653,7 +659,7 @@ frames [1,6,128,256]  (prev RGB | next RGB, 与之前相同)
 | `models/flow.bin` / `flow_v79.bin` / `flow.json` | 重转的 v81/v79 context binary + 新描述 |
 | `build/scripts/convert_all.sh` | gen_models 用 `/opt/python3.12/bin/python3`（避开 qairt-py 的 numpy 2/onnxruntime 冲突）；QNN info json 兼容 `info.graphs` 结构 |
 | `pipeline/cfss_offline.c` → `cfss_offline` | 自适应 tau、`--alpha-max` 默认 0.50、`--dump-flow` |
-| `build/capture/CfssCapture.java` → `cfss_capture.jar` | auto 只走 screencap；新增 `--method vdisplay` 探针 |
+| `build/capture/CfssCapture.java` → `cfss_capture.jar` | auto 只走 screencap；新增 `--method vdisplay` 探针（+ prepareMainLooper→systemMain 顺序、`ContextImpl.createSystemContext`、`DisplayManagerGlobal.createVirtualDisplay` 兜底、失败改打 cause 链） |
 
 版本号仍为 `0.0.6`；`backend.sh` 契约、`models/*.bin` 的 graph 名与 I/O 名均未变。
 
