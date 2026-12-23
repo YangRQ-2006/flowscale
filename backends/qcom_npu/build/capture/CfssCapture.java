@@ -93,6 +93,28 @@ public class CfssCapture {
         return sb.toString();
     }
 
+    /** PowerManager.isInteractive(): VirtualDisplay mirrors give 0 frames while the screen is off (Doze). */
+    private static boolean g_interactive = true;
+    private static boolean checkInteractive(Object ctx, String tag) {
+        try {
+            if (ctx instanceof Context) {
+                Object pm = ((Context) ctx).getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    Method m = pm.getClass().getMethod("isInteractive");
+                    Object r = m.invoke(pm);
+                    g_interactive = Boolean.TRUE.equals(r);
+                    log(tag + ": PowerManager.isInteractive = " + g_interactive
+                            + (g_interactive ? "" : "  (screen OFF / Doze -> VirtualDisplay yields 0 frames; wake the screen before probing)"));
+                    return g_interactive;
+                }
+                log(tag + ": getSystemService(POWER_SERVICE) -> null");
+            }
+        } catch (Throwable t) {
+            log(tag + ": isInteractive check failed: " + chain(t));
+        }
+        return true;   /* unknown -> proceed and let the frame counter decide */
+    }
+
     private static Object callStatic(Class<?> c, String name, Class<?>[] types, Object... args) throws Exception {
         Method m = c.getDeclaredMethod(name, types);
         m.setAccessible(true);
@@ -797,8 +819,12 @@ public class CfssCapture {
     private static void reportFramePixels(String tag, Image img) {
         try {
             Image.Plane p = img.getPlanes()[0];
-            ByteBuffer buf = p.getBuffer();
-            int n = buf.remaining();
+            /* writePpm() leaves the buffer positioned near the end, so a plain
+             * buf.remaining() is ~0 -> samples=0 -> meanLuma=-1 (looked "BLACK").
+             * Always sample through a fresh duplicate with position 0. */
+            ByteBuffer buf = p.getBuffer().duplicate();
+            buf.clear();
+            int n = buf.capacity();
             long sum = 0; int mx = 0; int samples = 0;
             for (int i = 0; i + 2 < n && samples < 4000; i += Math.max(3, n / 4000)) {
                 int b = buf.get(i) & 255, g = buf.get(i + 1) & 255, r = buf.get(i + 2) & 255;
@@ -817,7 +843,11 @@ public class CfssCapture {
      * systemMain on the main thread, run the polling on a worker thread, and let the main
      * thread sit in Looper.loop() until a posted quitSafely() fires. */
     private static int probeVirtualDisplay(final String out, final int waitMs, final int width, final int height) {
-        systemContext();                       /* must happen on the main thread, caches ctx */
+        Object ctx0 = systemContext();         /* must happen on the main thread, caches ctx */
+        if (!checkInteractive(ctx0, "vdisplay")) {
+            log("vdisplay: skipped -- screen is off (this is NOT a mirror failure)");
+            return -1;
+        }
         if (!g_looperPreparedByUs) {
             log("vdisplay: main looper was not prepared by us, running probe inline");
             return probeVirtualDisplayBody(out, waitMs, width, height);
@@ -878,6 +908,14 @@ public class CfssCapture {
                         Integer got = null;
                         frames++;
                         if (frames == 1) {
+                            try {
+                                android.hardware.HardwareBuffer hb = img.getHardwareBuffer();
+                                log("vdisplay A: Image.getHardwareBuffer() = " + hb
+                                        + (hb != null ? " " + hb.getWidth() + "x" + hb.getHeight() + " fmt=" + hb.getFormat()
+                                        + " layers=" + hb.getLayers() + " usage=0x" + Long.toHexString(hb.getUsage()) : "")
+                                        + "  (import path: AHardwareBuffer -> EGLImage -> glEGLImageTargetTexture2DOES)");
+                                if (hb != null) hb.close();
+                            } catch (Throwable t) { log("vdisplay A: getHardwareBuffer failed: " + chain(t)); }
                             String p = ppmPath(out, 0);
                             Image.Plane pl = img.getPlanes()[0];
                             int rs = pl.getRowStride(), ps = pl.getPixelStride();
@@ -899,11 +937,18 @@ public class CfssCapture {
             final int[] cbCount = {0};
             final long[] cbFirstMs = {-1};
             final long tb = SystemClock.uptimeMillis();
-            SurfaceTexture st = new SurfaceTexture(false);
+            SurfaceTexture st = null;
+            try { st = new SurfaceTexture(0); log("vdisplay B: SurfaceTexture(0) (texName=0, single-buffer trick) created"); }
+            catch (Throwable t) { log("vdisplay B: new SurfaceTexture(0) failed: " + chain(t)); }
+            if (st == null) { st = new SurfaceTexture(false); log("vdisplay B: fallback new SurfaceTexture(false)"); }
+            try { st.setDefaultBufferSize(width, height); log("vdisplay B: setDefaultBufferSize(" + width + "," + height + ") ok"); }
+            catch (Throwable t) { log("vdisplay B: setDefaultBufferSize failed: " + chain(t)); }
+            final SurfaceTexture stF = st;
             st.setOnFrameAvailableListener(new SurfaceTexture.OnFrameAvailableListener() {
                 public void onFrameAvailable(SurfaceTexture surfaceTexture) {
                     cbCount[0]++;
                     if (cbFirstMs[0] < 0) cbFirstMs[0] = SystemClock.uptimeMillis() - tb;
+                    try { stF.updateTexImage(); } catch (Throwable ignored) {}
                 }
             }, handler);
             Surface stSurf = new Surface(st);
@@ -912,7 +957,7 @@ public class CfssCapture {
             long endB = SystemClock.uptimeMillis() + Math.min(Math.max(waitMs, 1500), 4000);
             while (SystemClock.uptimeMillis() < endB && cbCount[0] < 6) Thread.sleep(30);
             log("vdisplay B: onFrameAvailable count=" + cbCount[0] + " firstCallbackAfterMs=" + cbFirstMs[0]
-                    + (cbCount[0] > 0 ? " (SurfaceTexture receives frames)" : " (no frames on SurfaceTexture)"));
+                    + (cbCount[0] > 0 ? " (SurfaceTexture receives frames)" : " (no frames on SurfaceTexture -- dropping route B; use Image.getHardwareBuffer() -> EGLImage)"));
             try { if (vd != null) { vd.release(); vd = null; } } catch (Throwable t) { log("vdisplay B release: " + t); }
             try { stSurf.release(); } catch (Throwable ignored) {}
             try { st.release(); } catch (Throwable ignored) {}
@@ -975,6 +1020,7 @@ public class CfssCapture {
         }
         if (method.equals("vdisplay")) {
             saved = probeVirtualDisplay(out, waitMs, w, h);
+            if (saved < 0) { log("vdisplay skipped (screen off); exit 3"); System.exit(3); }
         }
 
         if (saved == 0) {

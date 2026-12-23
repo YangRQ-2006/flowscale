@@ -11,6 +11,7 @@ backends/qcom_npu/
 ├── libhtpextshim.so        # HTP extensions C++ 包装（perf_profile 用，qnn_runner 运行时 dlopen；runtime/ 下也有一份）
 ├── cfss_offline            # arm64-v8a 离线帧管线验证工具（两帧插帧 + 多帧时域超分 CFTSR-lite）
 ├── cfss_capture.jar        # app_process 系统层镜像采集探针（classes.dex）
+├── cfss_rt / cfss_rt.jar / libcfss_rt.so   # P2 最小实时闭环（VirtualDisplay → HardwareBuffer → EGLImage → GL blit → 覆盖层，第七轮）
 ├── cfss_gpu                # EGL pbuffer + GLES3 合成骨架（warp_blend / hud_mask / sr_lite）
 ├── backend.sh              # CFSS 后端契约：probe / start / stop / status
 ├── pipeline/               # cfss_offline.c + build_offline.sh
@@ -695,3 +696,81 @@ CLASSPATH=$M/cfss_capture.jar app_process /system/bin CfssCapture \
 ```
 
 设备上要重点回报：`flow` 全零/同帧/平移三个用例的数值、`cfss_offline` 的每帧 `flow` 统计行与 `psnr_gain_ref_avg`、以及 `vdisplay A/B` 两段日志（`frames=` / `meanLuma=` / `onFrameAvailable count=`）。
+
+
+---
+
+## 第七轮（按 `README_第七轮实测与修复指令.md`）
+
+r6b 实测确认了突破口：`Looper.prepareMainLooper() → ActivityThread.systemMain() → getSystemContext()` 全通，
+`DisplayManager.createVirtualDisplay(..., AUTO_MIRROR=16)` 返回 VirtualDisplay id=11，ImageReader 62–86 ms 出首帧、6 帧/窗口，内容与 screencap 一致。
+本轮：修掉 `cfss_capture` 的两个前提问题（亮屏判断 / meanLuma bug）、试完 SurfaceTexture（B 路），并落地 **P2 最小实时闭环 stage 0（`cfss_rt`）**。
+
+### 1. `cfss_capture.jar` 修正（按实测反馈 §2、§3）
+
+| 问题 | 修法 |
+|---|---|
+| `reportFramePixels` 报 `meanLuma=-1 maxLuma=0 (BLACK)` | `writePpm()` 先把 `ByteBuffer.position()` 推到了行尾，`buf.remaining()` 只剩几字节 → `samples=0`。现在统计走 `buf.duplicate(); buf.clear()`（position 0，`capacity()` 长度）——像素抽样与写盘互不影响 |
+| 息屏/Doze 时 `frames=0` 会被误报成“镜像不可用” | 新增 `checkInteractive(ctx)`：`PowerManager.isInteractive()`，`vdisplay` 探针开始就打印 `PowerManager.isInteractive = false (screen OFF / Doze -> VirtualDisplay yields 0 frames; wake the screen before probing)` 并 **跳过探针（返回 −1，进程 exit 3，日志 `vdisplay: skipped -- screen is off (this is NOT a mirror failure)`）**；`--debug` 下 auto 的附带探针同样跳过 |
+| SurfaceTexture（B 路）0 回调 | 先试 `new SurfaceTexture(0)`（单缓冲会丢帧的规避），失败回退 `new SurfaceTexture(false)`；`setDefaultBufferSize(width,height)`；listener 里调用 `updateTexImage()`；仍为 0 时明确打 `(no frames on SurfaceTexture -- dropping route B; use Image.getHardwareBuffer() -> EGLImage)`。B 路只作参考，实时化不再依赖它 |
+| 为下一步铺路 | 探针 A 首帧多发一行 `Image.getHardwareBuffer() = … WxH fmt=… layers=… usage=0x… (import path: AHardwareBuffer -> EGLImage -> glEGLImageTargetTexture2DOES)` |
+
+### 2. 新增 `cfss_rt`：P2 最小实时闭环 stage 0（blit only）
+
+按反馈 §4 的顺序先做第 1、2 步：**HardwareBuffer 入 GL** + **覆盖层 blit 回显**。
+
+```
+cfss_rt (sh) → CLASSPATH=cfss_rt.jar app_process CfssRt
+  Java: prepareMainLooper → systemMain → systemContext → isInteractive 检查
+        DisplayManager.createVirtualDisplay(AUTO_MIRROR, → ImageReader RGBA_8888)
+        SurfaceControl.Builder(name).setBufferSize(w,h).setFormat(TRANSLUCENT).setOpaque(false).build()
+        → new Surface(SurfaceControl)（hidden 构造，反射）
+        → Transaction.show / setLayer(0x40000000) / setPosition(0,0) / apply
+        循环: ImageReader.acquireLatestImage → Image.getHardwareBuffer() → nativeFrame()
+  Native (libcfss_rt.so, JNI + EGL + GLES3):
+        AHardwareBuffer_fromHardwareBuffer
+        → eglGetNativeClientBufferANDROID → eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID, EGL_IMAGE_PRESERVED_KHR)
+        → glEGLImageTargetTexture2DOES(GL_TEXTURE_EXTERNAL_OES) → samplerExternalOES 全屏 blit
+        → 覆盖层 EGL window surface（eglCreateWindowSurface(ANativeWindow_fromSurface)）→ eglSwapBuffers
+        → 每帧 eglDestroyImageKHR；--dump-frame N 时 glReadPixels 存 PPM 做像素核对
+```
+
+用法（设备上）：
+
+```sh
+M=/data/adb/modules/cfss_universal/backends/qcom_npu
+$M/cfss_rt --seconds 10 --stats-every 60                         # 覆盖层 blit 回显，屏幕需亮着
+$M/cfss_rt --seconds 10 --overlay none --dump-frame 30 --out /data/local/tmp/rt   # 离屏(不画覆盖层) + 转储第 30 帧
+$M/cfss_rt --seconds 10 --vflip 1                                # 若回显上下颠倒，加这个（ExternalOES 采样行序）
+```
+
+日志/指标：每 60 帧与结束时打印 `frames / fps / draw_avg p50 p95 p99（nativeFrame 总耗时：EGLImage+draw+swap）/ age_p50 age_p95（ImageReader 时间戳到当前的帧龄）`，
+以及失败计数 `native failures: hb= clientbuf= eglImage= texImage= glErr=`；退出码 `0 ok / 2 失败 / 3 息屏跳过`。
+
+设计取舍（都已在此轮代码里）：
+- **触摸穿透**：SurfaceControl 图层没有 InputWindow，输入天然穿透，不需要 `FLAG_NOT_TOUCHABLE`；
+- **清理**：退出时 `Transaction.hide+remove+apply` → `SurfaceControl.release()` → `Surface.release()` → `vd.release()` → `reader.close()` → `nativeClose()`（EGL 上下文/程序/纹理/FBO/ANativeWindow 全释放）；
+- **息屏**：`isInteractive=false` 直接 exit 3（不建 VirtualDisplay、不误报失败）；
+- **每步反射都有 cause 链日志**：Builder 构造/`setBufferSize`/`setFormat`/`setOpaque`/`build`/`new Surface(sc)`/`Transaction.*` 哪一步在 A17 上失败一眼可见；任一必需步骤失败则自动降级 `--overlay none`（离屏渲染 + 统计照常，`--dump-frame` 仍可用）；
+- **行序**：ExternalOES 采样行序未定，默认 `--vflip 0`，若覆盖层/转储上下颠倒用 `--vflip 1`（`uFlip` uniform 翻 vUv，不改像素）。
+
+**验证顺序（设备）**：
+
+```sh
+# A) 先离屏验证 HardwareBuffer → EGLImage → GL → 像素（不依赖覆盖层是否建成功）
+$M/cfss_rt --seconds 5 --overlay none --dump-frame 30 --out /data/local/tmp/rt
+ls -l /data/local/tmp/rt/rt_dump.ppm            # 应有 1220x2656 P6；抽样非黑（可用 cfss_capture 的 vd5.ppm 对照）
+# B) 再开覆盖层看回显
+$M/cfss_rt --seconds 10 --stats-every 60        # 看 fps / draw p50 / age p50，与 screencap 对照是否镜像
+# C) 息屏跑一次，应 exit 3 且日志写 “skipped -- screen is off (this is NOT a mirror failure)”
+```
+
+### 3. 本轮改动文件
+
+| 文件 | 改动 |
+|---|---|
+| `build/capture/CfssCapture.java` → `cfss_capture.jar` | reportFramePixels duplicate/clear；`checkInteractive`（PowerManager）+ 息屏跳过 exit 3；SurfaceTexture(0)/setDefaultBufferSize/updateTexImage；探针 A 打印 HardwareBuffer 信息 |
+| `build/rt/CfssRt.java` / `cfss_rt_jni.c` / `build_rt.sh` → `cfss_rt`、`cfss_rt.jar`、`libcfss_rt.so` | **新**：最小实时闭环 stage 0（VirtualDisplay → HardwareBuffer → EGLImage → GL blit → SurfaceControl 覆盖层 + 延迟/fps 统计） |
+| `README.md` | 本章 + 目录 |
+
+版本号仍 `0.0.6`；`backend.sh` 契约、`models/*.bin` 的 graph/I/O 名不变。`qnn_runner`/`cfss_offline`/`cfss_gpu` 与 r6b 字节相同。
