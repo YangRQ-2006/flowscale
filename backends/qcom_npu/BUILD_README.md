@@ -812,3 +812,30 @@ $M/cfss_rt --seconds 10 --stats-every 60 --stats-file /data/local/tmp/rt_stats.t
 $M/cfss_rt --seconds 5 --overlay none --import cpu --present lock --dump-frame 10 --out /data/local/tmp/rt
 ```
 产物：`cfss_rt`（wrapper，未变）、`cfss_rt.jar` 10137 B md5 c9bf32ce97e3c02aaa89dea4ac592fd1、`libcfss_rt.so` 21408 B md5 6051f124b1315906a6503000ab1b5d02。
+
+---
+
+## 第九轮（r9）：修复 worker 线程无 EGL 上下文（r8 所有输出全 0 的根因）
+
+r8 设备实测：A（退出/summary/stats-file）、`--import cpu` 完成、Doze exit 3、overlay swap→lock 降级链都通过；但 dump 全 0、overlay 写进去也是空像素、draw_avg 低到 0.12–0.85ms。根因：**EGL/GL 上下文是 thread-local**，`nativeInit()` 在主线程 `eglMakeCurrent`，`nativeFrame()` 在 worker 线程调用 → worker 上 `eglGetCurrentContext()==EGL_NO_CONTEXT`，所有 GL 调用是 no-op（`glGetError()` 也恒 0）。
+
+### 改动（`build/rt/cfss_rt_jni.c`、`build/rt/CfssRt.java`）
+1. `nativeInit()` 在 init_gl 之后 `eglMakeCurrent(dpy, NO_SURFACE, NO_SURFACE, NO_CONTEXT)` 主动解绑，日志打印 `nativeInit: context released on main thread (worker must nativeAttach)`。
+2. 新增 JNI `nativeAttach()`（`Java_CfssRt_nativeAttach`）：调用线程若无当前上下文则 `eglMakeCurrent(dpy, surf, surf, ctx)`，有 overlay window surface 且 present!=lock 时用 window，否则用 pbuffer；返回 0=刚绑定 / 1=已有 / <0 失败。
+3. worker 线程 `run()` 开头先调 `nativeAttach()` 并打印 `worker thread: nativeAttach rc=…`；rc<0 直接结束（finisher 照样打 summary 与 failures 并 exit 2）。
+4. `nativeFrame()` 入口自检：`eglGetCurrentContext()==EGL_NO_CONTEXT` 时打印 `nativeFrame: NO CURRENT CONTEXT on calling thread -> attaching` 并尝试 attach（失败返回 −20）；`draw glError 0x…` 打印时带 import 方式；`native failures` 不变。
+5. overlay 几何：去掉 `Transaction.setBufferSize` / `Transaction.setGeometry`（r8 SF 报 `bounds={0,0,2656,1220}` 转置），只保留 `Builder.setBufferSize(w,h)`、`setFormat(TRANSLUCENT)`、`setOpaque(false)`、`Transaction.show/setLayer(0x40000000)/setPosition(0,0)`。
+6. swap 失败的降级仍在 worker 线程内：`eglMakeCurrent(g_pbuf…)` + `eglDestroySurface(winsurf)` → `ANativeWindow_lock/unlockAndPost`（同线程，没问题）。
+
+产物：`cfss_rt.jar` 10031 B、`libcfss_rt.so` 22456 B（md5 见交付说明）；`cfss_rt` wrapper 不变。版本号 0.0.6，其余文件与 r8 相同。
+
+### 设备验证
+```sh
+M=/data/adb/modules/cfss_universal/backends/qcom_npu
+# 1) 离屏 dump：应非黑（关键看 worker attach rc=0 与 dump sampling nonzero>0）
+$M/cfss_rt --seconds 5 --overlay none --dump-frame 30 --out /data/local/tmp/rt; echo exit=$?
+# 2) 覆盖层：screen 上出现镜像画面（rotation 0 竖屏 1220x2656）
+$M/cfss_rt --seconds 10 --stats-every 60 --stats-file /data/local/tmp/rt_stats.txt --dump-frame 30 --out /data/local/tmp/rt
+# 3) 强制 CPU 导入 / lock 交叉验证
+$M/cfss_rt --seconds 5 --overlay none --import cpu --present lock --dump-frame 10 --out /data/local/tmp/rt
+```

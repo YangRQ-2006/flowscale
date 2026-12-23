@@ -170,14 +170,8 @@ public class CfssRt {
             txn.getClass().getDeclaredMethod("show", sc).invoke(txn, sctl);
             txn.getClass().getDeclaredMethod("setLayer", sc, int.class).invoke(txn, sctl, Integer.valueOf(0x40000000));
             txn.getClass().getDeclaredMethod("setPosition", sc, float.class, float.class).invoke(txn, sctl, 0f, 0f);
-            /* buffer size + geometry on the transaction too (round-8 request) */
-            try { txn.getClass().getDeclaredMethod("setBufferSize", sc, int.class, int.class).invoke(txn, sctl, w, h); log("Transaction.setBufferSize ok"); }
-            catch (Throwable t) { log("Transaction.setBufferSize: " + chain(t)); }
-            try {
-                txn.getClass().getDeclaredMethod("setGeometry", sc, Rect.class, Rect.class, int.class)
-                        .invoke(txn, sctl, new Rect(0, 0, w, h), new Rect(0, 0, w, h), 0);
-                log("Transaction.setGeometry ok");
-            } catch (Throwable t) { log("Transaction.setGeometry: " + chain(t)); }
+            /* round 9: SF showed bounds {0,0,2656,1220} (transposed) with Transaction.setBufferSize/setGeometry;
+             * rely only on Builder.setBufferSize(w,h) + Transaction.setPosition(0,0) now. */
             txn.getClass().getDeclaredMethod("apply").invoke(txn);
             log("overlay Transaction show/setLayer(0x40000000)/setPosition/apply ok");
         } catch (Throwable t) { log("overlay Transaction: " + chain(t)); }
@@ -203,6 +197,7 @@ public class CfssRt {
     /* ------------------------------------------------ JNI */
     private static native int nativeInit(Object overlaySurface, int w, int h, int mode, int flip,
                                          String dumpPath, int dumpFrame, int importMode, int presentMode);
+    private static native int nativeAttach();
     private static native long nativeFrame(Object hardwareBuffer, long ptsNs, int idx);
     private static native int nativeGetFailCounts(int[] out);
     private static native void nativeClose();
@@ -330,6 +325,11 @@ public class CfssRt {
         sTStart = SystemClock.uptimeMillis();
         Thread worker = new Thread(new Runnable() {
             public void run() {
+                /* EGL context is thread-local: bind it on THIS worker thread before any frame */
+                int ar = -99;
+                try { ar = nativeAttach(); } catch (Throwable t) { log("nativeAttach: " + chain(t)); }
+                log("worker thread: nativeAttach rc=" + ar + " (0=attached now, 1=already had context)");
+                if (ar < 0) { log("worker: no EGL context on worker thread -> cannot render"); return; }
                 long deadline = sTStart + (long) (fSeconds * 1000.0);
                 while (SystemClock.uptimeMillis() < deadline) {
                     int done; synchronized (sLock) { done = sNFrames; }

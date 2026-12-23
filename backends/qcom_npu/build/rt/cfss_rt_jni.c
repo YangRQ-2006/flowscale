@@ -84,6 +84,7 @@ static GLuint g_progOES = 0, g_prog2D = 0, g_texOES = 0, g_tex2D = 0, g_fbo = 0,
 static GLint g_uFlipOES = -1, g_uTexOES = -1, g_uFlip2D = -1, g_uTex2D = -1;
 static int g_fail_hb = 0, g_fail_cb = 0, g_fail_img = 0, g_fail_tex = 0, g_fail_swap = 0, g_fail_lock = 0, g_fail_lockpost = 0;
 static int g_swap_switched = 0, g_import_switched = 0;
+static int g_fail_hb_or_ctx_check = 0;
 
 static GLuint compile(GLenum type, const char* src) {
   GLuint sh = glCreateShader(type);
@@ -187,6 +188,25 @@ static void write_ppm_rgba(const char* path, const unsigned char* px, int w, int
   free(row); fclose(f);
 }
 
+/* Bind the EGL context to the calling thread (EGL contexts are thread-local). */
+static int attach_current(void) {
+  if (g_dpy == EGL_NO_DISPLAY || g_ctx == EGL_NO_CONTEXT) return -1;
+  if (eglGetCurrentContext() != EGL_NO_CONTEXT) return 1;
+  EGLSurface s = (g_winsurf != EGL_NO_SURFACE && g_present != 2) ? g_winsurf : g_pbuf;
+  if (s == EGL_NO_SURFACE) return -2;
+  if (!eglMakeCurrent(g_dpy, s, s, g_ctx)) {
+    LOGI("eglMakeCurrent(thread attach, %s) failed 0x%x", (s == g_winsurf ? "window" : "pbuffer"), eglGetError());
+    return -3;
+  }
+  LOGI("thread attach: eglMakeCurrent(%s) ok ctx=%p", (s == g_winsurf ? "window" : "pbuffer"), (void*)g_ctx);
+  return 0;
+}
+
+JNIEXPORT jint JNICALL Java_CfssRt_nativeAttach(JNIEnv* env, jclass clazz) {
+  (void)env; (void)clazz;
+  return attach_current();
+}
+
 JNIEXPORT jint JNICALL Java_CfssRt_nativeInit(JNIEnv* env, jclass clazz, jobject overlaySurface,
                                               jint w, jint h, jint mode, jint flip,
                                               jstring dumpPath, jint dumpFrame, jint importMode, jint presentMode) {
@@ -249,6 +269,10 @@ JNIEXPORT jint JNICALL Java_CfssRt_nativeInit(JNIEnv* env, jclass clazz, jobject
   }
   if (init_gl() != 0) return -2;
   clear_egl_err();
+  /* EGL contexts are thread-local: release the context on this (main) thread so the
+   * worker thread can make it current in nativeAttach()/nativeFrame(). */
+  eglMakeCurrent(g_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+  LOGI("nativeInit: context released on main thread (worker must nativeAttach)");
   LOGI("nativeInit ok: %dx%d flip=%d import=%d present=%d haveWin=%d useWin=%d dumpFrame=%d dump=%s",
        g_w, g_h, g_flip, g_import, g_present, g_have_win, g_use_win, g_dump_frame, g_dump_path[0] ? g_dump_path : "(none)");
   return 0;
@@ -295,6 +319,12 @@ static int import_cpu(JNIEnv* env, jobject hbObj) {
 JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobject hbObj, jlong ptsNs, jint idx) {
   (void)clazz; (void)ptsNs;
   double t0 = now_us();
+  if (eglGetCurrentContext() == EGL_NO_CONTEXT) {
+    if (g_fail_hb_or_ctx_check == 0) g_fail_hb_or_ctx_check = 1;
+    LOGI("nativeFrame: NO CURRENT CONTEXT on calling thread -> attaching");
+    int ar = attach_current();
+    if (ar < 0) { LOGI("nativeFrame: attach failed rc=%d", ar); return -20; }
+  }
   if (hbObj == NULL) return -1;
   EGLImageKHR img = EGL_NO_IMAGE_KHR;
   int use_egl = (g_import != 2);
@@ -332,7 +362,10 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
   glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
   glFinish();
   GLenum e = glGetError();
-  if (e != GL_NO_ERROR && g_fail_tex++ < 3) LOGI("draw glError 0x%x (frame %d)", e, idx);
+  if (e != GL_NO_ERROR) {
+    g_fail_tex++;
+    if (g_fail_tex <= 3) LOGI("draw glError 0x%x (frame %d, import=%s)", e, idx, use_egl ? "egl" : "cpu");
+  }
 
   /* ---- dump from the FBO (works in every present mode) ---- */
   if (idx == g_dump_frame && g_dump_path[0]) {
