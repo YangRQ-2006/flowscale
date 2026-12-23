@@ -169,6 +169,7 @@ static GLint g_uSrSrc = -1, g_uSrOrig = -1, g_uSrSize = -1, g_uSrSharp = -1, g_u
 static int g_fail_hb = 0, g_fail_cb = 0, g_fail_img = 0, g_fail_tex = 0, g_fail_swap = 0, g_fail_lock = 0, g_fail_lockpost = 0;
 static int g_swap_switched = 0, g_import_switched = 0;
 static int g_fail_hb_or_ctx_check = 0;
+static double g_sr_us_sum = 0.0; static int g_sr_calls = 0;
 
 static GLuint compile(GLenum type, const char* src) {
   GLuint sh = glCreateShader(type);
@@ -257,14 +258,25 @@ static int init_gl(void) {
   if (st != GL_FRAMEBUFFER_COMPLETE) { LOGI("FBO incomplete 0x%x", st); return -2; }
 
   if (g_sr_mode) {
-    g_progSR = link_prog(FRAG_SR, &g_uSrSrc, &g_uSrSize);   /* uSrc / uSrcSize (unused 2nd out) */
+    GLint dummy1 = -1, dummy2 = -1;
+    g_progSR = link_prog(FRAG_SR, &dummy1, &dummy2);   /* link_prog only resolves uTex/uFlip (for OES/2D progs) */
     if (!g_progSR) { LOGI("sr_lite program failed"); return -3; }
+    /* round 11: resolve every sr_lite uniform by its real name and log the locations */
+    g_uSrSrc   = glGetUniformLocation(g_progSR, "uSrc");
+    g_uSrSize  = glGetUniformLocation(g_progSR, "uSrcSize");
     g_uSrOrig  = glGetUniformLocation(g_progSR, "uOrig");
     g_uSrSharp = glGetUniformLocation(g_progSR, "uSharp");
     g_uSrLo    = glGetUniformLocation(g_progSR, "uRingLo");
     g_uSrHi    = glGetUniformLocation(g_progSR, "uRingHi");
-    g_uSrHud   = glGetUniformLocation(g_progSR, "uHud");
+    g_uSrHud   = glGetUniformLocation(g_progSR, "uHud[0]");
+    if (g_uSrHud < 0) g_uSrHud = glGetUniformLocation(g_progSR, "uHud");
     g_uSrHudN  = glGetUniformLocation(g_progSR, "uHudCount");
+    LOGI("sr_lite uniforms: uSrc=%d uSrcSize=%d uOrig=%d uSharp=%d uRingLo=%d uRingHi=%d uHud=%d uHudCount=%d",
+         g_uSrSrc, g_uSrSize, g_uSrOrig, g_uSrSharp, g_uSrLo, g_uSrHi, g_uSrHud, g_uSrHudN);
+    if (g_uSrSrc < 0 || g_uSrSize < 0 || g_uSrOrig < 0 || g_uSrSharp < 0 || g_uSrLo < 0 || g_uSrHi < 0 || g_uSrHudN < 0) {
+      LOGI("sr_lite: MISSING uniform location(s) -> abort init");
+      return -3;
+    }
     int hw = g_w / 2, hh = g_h / 2;
     glGenTextures(1, &g_srDownTex);
     glBindTexture(GL_TEXTURE_2D, g_srDownTex);
@@ -500,10 +512,12 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
   GLuint out_fbo = g_fbo;
   /* ---- optional GPU sr_lite pass: 0.5x downsample -> Catmull-Rom+directional sharpen -> full res ---- */
   if (g_sr_mode) {
+    double t_sr0 = now_us();
     int hw = g_w / 2, hh = g_h / 2;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_srDownFbo);
     glBlitFramebuffer(0, 0, g_w, g_h, 0, 0, hw, hh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    { GLenum eb = glGetError(); if (eb != GL_NO_ERROR) { g_fail_tex++; if (g_fail_tex <= 3) LOGI("sr downsample blit glError 0x%x (frame %d)", eb, idx); } }
     glBindFramebuffer(GL_FRAMEBUFFER, g_fbo2);
     glViewport(0, 0, g_w, g_h);
     glUseProgram(g_progSR);
@@ -523,6 +537,8 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
     glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, 0);
     glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, 0);
     glFinish();
+    double tsr = now_us();
+    g_sr_us_sum += (tsr - t_sr0); g_sr_calls++;
     GLenum e2 = glGetError();
     if (e2 != GL_NO_ERROR) { g_fail_tex++; if (g_fail_tex <= 3) LOGI("sr pass glError 0x%x (frame %d)", e2, idx); }
     out_fbo = g_fbo2;
@@ -591,6 +607,16 @@ JNIEXPORT jint JNICALL Java_CfssRt_nativeGetFailCounts(JNIEnv* env, jclass clazz
                 g_import_switched, g_swap_switched };
   (*env)->SetIntArrayRegion(env, out, 0, 9, v);
   return 0;
+}
+
+JNIEXPORT jdouble JNICALL Java_CfssRt_nativeGetSrMs(JNIEnv* env, jclass clazz) {
+  (void)env; (void)clazz;
+  return g_sr_calls > 0 ? (g_sr_us_sum / (double)g_sr_calls) / 1000.0 : 0.0;
+}
+
+JNIEXPORT jlong JNICALL Java_CfssRt_nativeGetSrCalls(JNIEnv* env, jclass clazz) {
+  (void)env; (void)clazz;
+  return (jlong)g_sr_calls;
 }
 
 JNIEXPORT void JNICALL Java_CfssRt_nativeClose(JNIEnv* env, jclass clazz) {

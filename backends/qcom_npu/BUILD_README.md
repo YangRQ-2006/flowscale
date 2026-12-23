@@ -879,3 +879,33 @@ $M/cfss_rt --seconds 5 --overlay none --sr lite --hud "0,0,0.25,0.25" --dump-fra
 $M/rt_ctl.sh start; sleep 3; $M/rt_ctl.sh status; $M/rt_ctl.sh stop
 ```
 产物：`cfss_rt.jar` 12046 B、`libcfss_rt.so` 26936 B、`cfss_rt`（未变）、新增 `rt_ctl.sh`。
+
+---
+
+## 第十一轮（r11）：修 `--sr lite` uniform 全 −1（0x502）+ hud_masks.json `regions` 格式 + sr pass 耗时统计
+
+### 1. 修 `--sr lite` 每帧 glError 0x502（根因：uniform location 没取到）
+r10 里 `g_progSR = link_prog(FRAG_SR, &g_uSrSrc, &g_uSrSize)`，而 `link_prog()` 查的是 `uTex`/`uFlip`（主 OES/2D program 的名字）→ `uSrc`/`uSrcSize`/`uOrig`/`uSharp`/`uRingLo`/`uRingHi`/`uHud`/`uHudCount` 全没设 → `uSrcSize=0` 除零、`uSrc` 未绑 → 0x502。
+- 改为 `link_prog(FRAG_SR, &dummy1, &dummy2)`，再逐个 `glGetUniformLocation(g_progSR, "真实名字")`：`uSrc`、`uSrcSize`、`uOrig`、`uSharp`、`uRingLo`、`uRingHi`、`uHud[0]`（取不到再试 `uHud`）、`uHudCount`。
+- 启动日志自检：`sr_lite uniforms: uSrc=… uSrcSize=… uOrig=… uSharp=… uRingLo=… uRingHi=… uHud=… uHudCount=…`；任一关键 uniform <0 直接 `sr_lite: MISSING uniform location(s) -> abort init` 返回 −3。
+- `glGetError` 检查点分步：降采样 blit 后（`sr downsample blit glError 0x…`）、SR pass 后（`sr pass glError 0x…`），都计入 `tex` 计数。
+
+### 2. HUD 掩码兼容模块 schema（`hud_masks.json` 的 `regions`）
+新增解析顺序：
+1. `{"regions":[{"name":…,"x1":0.0,"y1":0.0,"x2":1.0,"y2":0.14,"enabled":true},…]}`（`x1,y1`=左上、`x2,y2`=右下、归一化 y=0 顶行；`"enabled":false` 跳过并打印 `hud region skipped (enabled=false)`）；
+2. 兼容旧的 `{"x0":…,"y0":…,"x1":…,"y1":…}` 对象；
+3. 兼容旧的 `[[x0,y0,x1,y1],…]` 数组（>1.5 按像素归一化）。
+`--hud "…"` 行内写法不变。
+
+### 3. stats 增加 SR pass 耗时
+JNI 新增 `nativeGetSrMs()`（sr pass 累计 µs / 调用次数 → ms 平均）与 `nativeGetSrCalls()`；`stats:` / `summary:` 行末尾追加 `sr_pass_avg=0.00ms sr_calls=0`（`--sr off` 时为 0）。
+
+产物：`cfss_rt.jar` 12479 B（md5 见交付说明）、`libcfss_rt.so` 27912 B；`cfss_rt`、`rt_ctl.sh` 未变。
+
+### 设备验证
+```sh
+M=/data/adb/modules/cfss_universal/backends/qcom_npu
+$M/cfss_rt --seconds 5 --overlay none --sr lite --dump-frame 30 --out /data/local/tmp/rt
+#  期望: sr_lite uniforms 全 >=0；无 sr pass glError；tex=0；dump sum 正常
+$M/cfss_rt --seconds 5 --overlay layer --sr lite --hud-masks /data/adb/modules/cfss_universal/plugins/com.ss.android.ugc.aweme/hud_masks.json --dump-frame 30 --out /data/local/tmp/rt
+#  期望: "hud masks from …: N rect(s)" N>0

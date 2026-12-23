@@ -219,31 +219,54 @@ public class CfssRt {
         } catch (Throwable t) { log("readText " + path + ": " + chain(t)); return null; }
     }
 
-    /* {"masks":[[x0,y0,x1,y1],...]}  or  [{"x0":..,"y0":..,"x1":..,"y1":..},...] ; >1.5 => pixels */
+    /* Supported schemas:
+     *   1) module hud_masks.json : {"regions":[{"name":..,"x1":0.0,"y1":0.0,"x2":1.0,"y2":0.14,"enabled":true}, ...]}
+     *      (x1,y1 = top-left, x2,y2 = bottom-right, normalised, y=0 top; "enabled":false -> skipped)
+     *   2) {"masks":[[x0,y0,x1,y1],...]}  or  [{"x0":..,"y0":..,"x1":..,"y1":..},...]  ; >1.5 => pixels */
     private static int loadHudJson(String path, float[] rects, int[] n, int W, int H) {
         String buf = readText(path);
         if (buf == null) return 0;
         int start = n[0], found = 0;
         int p = 0;
-        while ((p = buf.indexOf("\"x0\"", p)) >= 0 && n[0] < 16) {
+        /* --- schema 1: regions objects with x1/y1/x2/y2 --- */
+        while ((p = buf.indexOf("\"x1\"", p)) >= 0 && n[0] < 16) {
+            int ob = buf.lastIndexOf('{', p), cb = buf.indexOf('}', p);
+            if (ob < 0 || cb < 0) { p += 4; continue; }
+            String obj = buf.substring(ob, cb + 1);
+            float x1 = numAfter(buf, p, "\"x1\"", 64), y1 = numAfter(buf, p, "\"y1\"", 160);
+            float x2 = numAfter(buf, p, "\"x2\"", 256), y2 = numAfter(buf, p, "\"y2\"", 352);
+            boolean enabled = true;
+            int pe = obj.indexOf("\"enabled\"");
+            if (pe >= 0) {
+                int pc = obj.indexOf(':', pe);
+                if (pc >= 0 && obj.substring(pc + 1).trim().startsWith("false")) enabled = false;
+            }
+            if (!Float.isNaN(x1) && !Float.isNaN(y1) && !Float.isNaN(x2) && !Float.isNaN(y2)) {
+                if (enabled) { addHud(rects, n, x1, y1, x2, y2, W, H); found++; }
+                else log("hud region skipped (enabled=false) at " + p);
+            }
+            p = cb;
+        }
+        /* --- schema 2a: objects with x0/y0/x1/y1 --- */
+        p = 0;
+        while (found == 0 && (p = buf.indexOf("\"x0\"", p)) >= 0 && n[0] < 16) {
             float x0 = numAfter(buf, p, "\"x0\"", 64), y0 = numAfter(buf, p, "\"y0\"", 256);
-            float x1 = numAfter(buf, p, "\"x1\"", 512), y1 = numAfter(buf, p, "\"y1\"", 768);
-            if (!Float.isNaN(x0) && !Float.isNaN(y0) && !Float.isNaN(x1) && !Float.isNaN(y1)) { addHud(rects, n, x0, y0, x1, y1, W, H); found++; }
+            float xx1 = numAfter(buf, p, "\"x1\"", 512), yy1 = numAfter(buf, p, "\"y1\"", 768);
+            if (!Float.isNaN(x0) && !Float.isNaN(y0) && !Float.isNaN(xx1) && !Float.isNaN(yy1)) { addHud(rects, n, x0, y0, xx1, yy1, W, H); found++; }
             p += 4;
         }
+        /* --- schema 2b: raw arrays [x0,y0,x1,y1] --- */
         if (found == 0) {
             p = 0;
             while ((p = buf.indexOf('[', p)) >= 0 && n[0] < 16) {
                 int q = buf.indexOf(']', p);
                 if (q < 0) break;
-                String inner = buf.substring(p + 1, q).trim();
-                String[] parts = inner.split(",");
+                String[] parts = buf.substring(p + 1, q).trim().split(",");
                 if (parts.length == 4) {
                     try {
-                        float a = Float.parseFloat(parts[0].trim()), b = Float.parseFloat(parts[1].trim());
-                        float c = Float.parseFloat(parts[2].trim()), d = Float.parseFloat(parts[3].trim());
-                        addHud(rects, n, a, b, c, d, W, H); found++;
-                        p = q + 1; continue;
+                        addHud(rects, n, Float.parseFloat(parts[0].trim()), Float.parseFloat(parts[1].trim()),
+                                Float.parseFloat(parts[2].trim()), Float.parseFloat(parts[3].trim()), W, H);
+                        found++; p = q + 1; continue;
                     } catch (Throwable ignored) {}
                 }
                 p++;
@@ -285,6 +308,8 @@ public class CfssRt {
     private static native int nativeAttach();
     private static native long nativeFrame(Object hardwareBuffer, long ptsNs, int idx);
     private static native int nativeGetFailCounts(int[] out);
+    private static native double nativeGetSrMs();
+    private static native long nativeGetSrCalls();
     private static native void nativeClose();
 
     /* ------------------------------------------------ run state shared with the finisher thread */
@@ -317,9 +342,11 @@ public class CfssRt {
         int n; synchronized (sLock) { n = sNFrames; }
         double el = (SystemClock.uptimeMillis() - sTStart) / 1000.0;
         if (el <= 0) el = 1e-3;
-        statsLine(String.format("%s: frames=%d elapsed=%.1fs fps=%.1f draw_avg=%.2fms p50=%.2fms p95=%.2fms p99=%.2fms age_p50=%.2fms age_p95=%.2fms",
+        double srMs = 0; long srCalls = 0;
+        try { srMs = nativeGetSrMs(); srCalls = nativeGetSrCalls(); } catch (Throwable ignored) {}
+        statsLine(String.format("%s: frames=%d elapsed=%.1fs fps=%.1f draw_avg=%.2fms p50=%.2fms p95=%.2fms p99=%.2fms age_p50=%.2fms age_p95=%.2fms sr_pass_avg=%.2fms sr_calls=%d",
                 tag, n, el, n / el, avg(sLat, n) / 1000.0, pct(sLat, n, 0.5) / 1000.0, pct(sLat, n, 0.95) / 1000.0,
-                pct(sLat, n, 0.99) / 1000.0, pct(sAge, n, 0.5) / 1000.0, pct(sAge, n, 0.95) / 1000.0));
+                pct(sLat, n, 0.99) / 1000.0, pct(sAge, n, 0.5) / 1000.0, pct(sAge, n, 0.95) / 1000.0, srMs, srCalls));
     }
 
     private static void finishAndExit(int waitMs) {
