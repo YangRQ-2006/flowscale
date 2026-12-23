@@ -70,6 +70,8 @@ emit_plugins() {
         echo "RAY_TRACING_MODE=$RAY_TRACING_MODE"
         echo "VIDEO_FULLSCREEN_ONLY=$VIDEO_FULLSCREEN_ONLY"
         echo "VIDEO_KEEP_UI=$VIDEO_KEEP_UI"
+        echo "REFRESH_RATE=$REFRESH_RATE"
+        echo "REFRESH_TARGET=$(cfss_refresh_target "$PACKAGE")"
         if [ "$PLUGIN_TYPE" = "video" ]; then
             if sh "$CFSS_MODULE_DIR/tools/videobox.sh" check "$PACKAGE" >/dev/null 2>&1; then
                 echo "VIDEOBOX_WHITELISTED=1"
@@ -266,6 +268,14 @@ cmd_state() {
     echo "ANDROID=$(getprop ro.build.version.release)"
     _os=$(getprop ro.mi.os.version.name 2>/dev/null)
     [ -n "$_os" ] && echo "OS=HyperOS $_os" || echo "OS=Android $(getprop ro.build.version.release)"
+    echo "ROM=$CFSS_ROM_ID"
+    echo "ROM_NAME=$CFSS_ROM_NAME"
+    cfss_capabilities
+    echo "CAP_REFRESH=$CAP_REFRESH"
+    echo "CAP_VDISPLAY=$CAP_VDISPLAY"
+    echo "CAP_OVERLAY=$CAP_OVERLAY"
+    echo "CAP_GAMEMODE=$CAP_GAMEMODE"
+    echo "CAP_THERMAL=$CAP_THERMAL"
     if [ -d /data/adb/ksu ] || [ "$(cut -d: -f3 /proc/self/attr/current 2>/dev/null)" = "ksu" ]; then
         echo "ROOT=KernelSU"
     elif [ -d /data/adb/magisk ]; then
@@ -281,6 +291,8 @@ cmd_state() {
     echo "POLL_INTERVAL=$POLL_INTERVAL"
     echo "VIDEOBOX_PATCH=$VIDEOBOX_PATCH"
     echo "FORCE_HIGH_REFRESH=$FORCE_HIGH_REFRESH"
+    echo "ADAPTIVE_REFRESH=$ADAPTIVE_REFRESH"
+    echo "REFRESH_TARGET=$(cfss_refresh_target "$(cfss_fg_pkg)")"
     echo "FOREGROUND=$(cfss_fg_pkg)"
     if service_running; then echo "SERVICE_RUNNING=1"; else echo "SERVICE_RUNNING=0"; fi
     _rm=$(sh "$CFSS_MODULE_DIR/tools/reboot.sh" --dry-run 2>/dev/null | sed -n 's/^MODE=//p' | head -1)
@@ -331,7 +343,7 @@ cmd_set_global() {
     _k="$1"
     _v="$2"
     case "$_k" in
-        ENABLE_BASELINE|ENABLE_BACKENDS|ALLOW_INJECTION|OVERRIDE_EXISTING_GAME_MODE|VIDEOBOX_PATCH|FORCE_HIGH_REFRESH)
+        ENABLE_BASELINE|ENABLE_BACKENDS|ALLOW_INJECTION|OVERRIDE_EXISTING_GAME_MODE|VIDEOBOX_PATCH|FORCE_HIGH_REFRESH|ADAPTIVE_REFRESH)
             case "$_v" in 0|1) ;; *) fail "invalid $_k value" ;; esac
             ;;
         POLL_INTERVAL)
@@ -350,6 +362,7 @@ cmd_set_global() {
         POLL_INTERVAL) POLL_INTERVAL="$_v" ;;
         VIDEOBOX_PATCH) VIDEOBOX_PATCH="$_v" ;;
         FORCE_HIGH_REFRESH) FORCE_HIGH_REFRESH="$_v" ;;
+        ADAPTIVE_REFRESH) ADAPTIVE_REFRESH="$_v" ;;
     esac
     {
         echo "# FlowScale 全局配置（由 WebUI 或手动编辑，修改后下一轮轮询生效）"
@@ -360,6 +373,7 @@ cmd_set_global() {
         echo "POLL_INTERVAL=$POLL_INTERVAL"
         echo "VIDEOBOX_PATCH=$VIDEOBOX_PATCH"
         echo "FORCE_HIGH_REFRESH=$FORCE_HIGH_REFRESH"
+        echo "ADAPTIVE_REFRESH=$ADAPTIVE_REFRESH"
     } > "$CFSS_CONFIG.tmp" && mv "$CFSS_CONFIG.tmp" "$CFSS_CONFIG"
     echo "OK=$_k=$_v"
 }
@@ -422,6 +436,9 @@ cmd_set_plugin() {
             ;;
         RAY_TRACING_MODE)
             case "$_v" in off|screen_space) ;; *) fail "invalid RAY_TRACING_MODE" ;; esac
+            ;;
+        REFRESH_RATE)
+            case "$_v" in auto|auto_hz|AUTO|disable) ;; *[!0-9.]*) fail "invalid REFRESH_RATE" ;; esac
             ;;
         *) fail "key not allowed" ;;
     esac
@@ -497,6 +514,12 @@ cmd_collect() {
     sh "$CFSS_MODULE_DIR/tools/collect_game.sh" "$_pkg" 2>&1
 }
 
+cmd_export_logs() {
+    # 一键采集设备环境/模块状态/后端日志 → /sdcard/Download/cfss_universal/logs/
+    _out=$(sh "$CFSS_MODULE_DIR/tools/collect_logs.sh" "/sdcard/Download/cfss_universal/logs" 2>&1 | tail -1)
+    echo "LOGS=$_out"
+}
+
 cmd_logs() {
     _n="${1:-80}"
     case "$_n" in ''|*[!0-9]*) _n=80 ;; esac
@@ -557,6 +580,7 @@ case "$1" in
     new-plugin) cmd_new_plugin "$2" "$3" "$4" "$5" "$6" ;;
     collect) cmd_collect "$2" ;;
     logs) cmd_logs "$2" ;;
+    export-logs) cmd_export_logs ;;
     probe-npu) cmd_probe_npu ;;
     bench) cmd_bench ;;
     preset) cmd_preset "$2" "$3" ;;

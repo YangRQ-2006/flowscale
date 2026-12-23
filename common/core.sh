@@ -43,12 +43,83 @@ cfss_load_config() {
     POLL_INTERVAL=3
     VIDEOBOX_PATCH=1
     FORCE_HIGH_REFRESH=0
+    ADAPTIVE_REFRESH=1
+    REFRESH_DEFAULT=auto
     [ -f "$CFSS_CONFIG" ] && . "$CFSS_CONFIG"
     case "$POLL_INTERVAL" in
         ''|*[!0-9]*) POLL_INTERVAL=3 ;;
     esac
     [ "$POLL_INTERVAL" -lt 1 ] && POLL_INTERVAL=1
     [ "$POLL_INTERVAL" -gt 30 ] && POLL_INTERVAL=30
+    if [ -z "${CFSS_ROM_LOADED:-}" ]; then cfss_rom_load; CFSS_ROM_LOADED=1; fi
+}
+
+# ---- 多 ROM 适配（roms/<id>/rom.profile + profile.conf） ------------------------
+cfss_rom_defaults() {
+    CFSS_ROM_ID="default"
+    CFSS_ROM_NAME="Default"
+    REFRESH_SETTINGS="system:peak_refresh_rate system:min_refresh_rate"
+    REFRESH_DISPLAY_CMD=""
+    REFRESH_NEEDS_NUDGE=0
+    REFRESH_SMART_FPS_SETTING=""
+    REFRESH_LOCK_TO_MAX_ON_ENTER=1
+    GAMEMODE_SUPPORTED=0
+    VIDEOBOX_PATH=""
+    THERMAL_SOURCE=thermalservice
+    HAS_VDISPLAY=1
+    HAS_SURFACECONTROL_LAYER=0
+    HAS_USER_PREFERRED_MODE=0
+    HAS_APPOP_OVERLAY=1
+}
+
+# 按 rom.profile 的 MATCH_PROP / MATCH_PROP_CONTAINS / MATCH_ANDROID / PRIORITY 匹配
+cfss_rom_load() {
+    cfss_rom_defaults
+    _base="$CFSS_MODULE_DIR/roms"
+    [ -d "$_base" ] || return 0
+    _best="" ; _best_pri=-1
+    for _d in "$_base"/*; do
+        [ -f "$_d/rom.profile" ] || continue
+        _id=$(basename "$_d")
+        MP=""; MC=""; MA=""; PR=0; MATCH_PROP=""; MATCH_PROP_CONTAINS=""; MATCH_ANDROID=""; PRIORITY=0
+        . "$_d/rom.profile" 2>/dev/null || true
+        MP="${MATCH_PROP:-}"; MC="${MATCH_PROP_CONTAINS:-}"; MA="${MATCH_ANDROID:-}"; PR="${PRIORITY:-0}"
+        [ "$_id" = "default" ] && continue
+        _ok=1
+        if [ -n "${MP:-}" ]; then
+            _v=$(getprop "$MP" 2>/dev/null)
+            [ -n "$_v" ] || _ok=0
+            if [ "$_ok" = "1" ] && [ -n "${MC:-}" ]; then
+                case "$_v" in *"$MC"*) ;; *) _ok=0 ;; esac
+            fi
+        fi
+        if [ "$_ok" = "1" ] && [ -n "${MA:-}" ]; then
+            _sdk=$(getprop ro.build.version.sdk 2>/dev/null)
+            _want=$(echo "$MA" | sed 's/>=//')
+            case "$MA" in ">="*) [ "${_sdk:-0}" -ge "${_want:-0}" ] 2>/dev/null || _ok=0 ;; esac
+        fi
+        [ "$_ok" = "1" ] || continue
+        [ "${PR:-0}" -gt "$_best_pri" ] 2>/dev/null && { _best_pri=${PR:-0}; _best="$_id"; }
+    done
+    [ -n "$_best" ] || _best="default"
+    if [ -f "$_base/$_best/rom.profile" ]; then
+        . "$_base/$_best/rom.profile" 2>/dev/null || true
+    fi
+    [ -f "$_base/$_best/profile.conf" ] && . "$_base/$_best/profile.conf" 2>/dev/null || true
+    CFSS_ROM_ID="$_best"
+    cfss_log "rom profile: $CFSS_ROM_ID (${CFSS_ROM_NAME:-$CFSS_ROM_ID})"
+}
+
+# 能力探测：CAP_* 0/1（供 state/WebUI/后端 context 使用）
+cfss_capabilities() {
+    CAP_REFRESH=0; CAP_VDISPLAY=0; CAP_OVERLAY=0; CAP_GAMEMODE=0; CAP_THERMAL=0; CAP_NPU=0
+    settings get system peak_refresh_rate >/dev/null 2>&1 && CAP_REFRESH=1
+    [ -x /system/bin/cmd ] && CAP_REFRESH=1
+    _sdk=$(getprop ro.build.version.sdk 2>/dev/null); [ "${_sdk:-0}" -ge 33 ] 2>/dev/null && CAP_VDISPLAY=1
+    [ -x /system/bin/app_process ] && CAP_VDISPLAY=1
+    [ "${HAS_SURFACECONTROL_LAYER:-0}" = "1" ] && CAP_OVERLAY=1
+    [ "${GAMEMODE_SUPPORTED:-0}" = "1" ] && { cmd game list-modes com.miHoYo.Yuanshen >/dev/null 2>&1 && CAP_GAMEMODE=1; }
+    dumpsys thermalservice 2>/dev/null | grep -q 'Thermal Status:' && CAP_THERMAL=1
 }
 
 cfss_fg_pkg() {
@@ -100,6 +171,7 @@ cfss_reset_plugin_vars() {
     VIDEO_KEEP_UI=1
     HUD_MASKS="hud_masks.json"
     ALLOW_ANTICHEAT_INJECTION=0
+    REFRESH_RATE="auto"
     PLUGIN_NOTES=""
 }
 
@@ -119,10 +191,11 @@ cfss_valid_downscale() {
 }
 
 cfss_plugin_sig() {
-    echo "$PLUGIN_TYPE|$PLUGIN_ENABLED|$FEATURE_BASELINE|$FEATURE_SUPERRES|$FEATURE_FRAMEGEN|$BASELINE_DOWNSCALE|$BASELINE_FPS|$ADAPTIVE_ENABLED|$FRAME_GEN_MULTIPLIER|$FRAME_GEN_TARGET_FPS|$SUPER_RES_TIER|$TARGET_MODE|$RAY_TRACING_MODE|$VIDEO_FULLSCREEN_ONLY|$VIDEO_KEEP_UI|$ALLOW_ANTICHEAT_INJECTION"
+    echo "$PLUGIN_TYPE|$PLUGIN_ENABLED|$FEATURE_BASELINE|$FEATURE_SUPERRES|$FEATURE_FRAMEGEN|$BASELINE_DOWNSCALE|$BASELINE_FPS|$ADAPTIVE_ENABLED|$FRAME_GEN_MULTIPLIER|$FRAME_GEN_TARGET_FPS|$SUPER_RES_TIER|$TARGET_MODE|$RAY_TRACING_MODE|$VIDEO_FULLSCREEN_ONLY|$VIDEO_KEEP_UI|$ALLOW_ANTICHEAT_INJECTION|$REFRESH_RATE"
 }
 
 cfss_write_context() {
+    cfss_capabilities
     _rt="$1"
     _pdir="$2"
     {
@@ -144,11 +217,17 @@ cfss_write_context() {
         echo "CFSS_VIDEO_FULLSCREEN_ONLY=$VIDEO_FULLSCREEN_ONLY"
         echo "CFSS_VIDEO_KEEP_UI=$VIDEO_KEEP_UI"
         echo "CFSS_HUD_MASKS=$HUD_MASKS"
+        echo "CFSS_REFRESH_RATE=$REFRESH_RATE"
         echo "CFSS_BASELINE_DOWNSCALE=$BASELINE_DOWNSCALE"
         echo "CFSS_BASELINE_FPS=$BASELINE_FPS"
         echo "CFSS_SCREEN_SIZE=$(wm size 2>/dev/null | tail -1)"
         echo "CFSS_ANDROID=$(getprop ro.build.version.release)"
         echo "CFSS_SOC=$(getprop ro.soc.model)"
+        echo "CFSS_ROM_ID=$CFSS_ROM_ID"
+        echo "CFSS_ROM_NAME=$CFSS_ROM_NAME"
+        echo "CFSS_CAP_REFRESH=$CAP_REFRESH"
+        echo "CFSS_CAP_VDISPLAY=$CAP_VDISPLAY"
+        echo "CFSS_CAP_OVERLAY=$CAP_OVERLAY"
     } > "$_rt/context.env" 2>/dev/null
 }
 
@@ -393,43 +472,120 @@ cfss_apply_backends() {
     done
 }
 
-cfss_refresh_enable() {
-    [ "$FORCE_HIGH_REFRESH" = "1" ] || return 0
-    _rf="$CFSS_STATE_DIR/refresh_orig.env"
-    if [ ! -f "$_rf" ]; then
-        {
-            echo "PEAK=$(settings get system peak_refresh_rate 2>/dev/null)"
-            echo "MIN=$(settings get system min_refresh_rate 2>/dev/null)"
-            echo "MIUI=$(settings get secure miui_refresh_rate 2>/dev/null)"
-        } > "$_rf"
-    fi
-    settings put system peak_refresh_rate 120 2>/dev/null
-    settings put secure miui_refresh_rate 120 2>/dev/null
-    settings put system min_refresh_rate 120 2>/dev/null
-    cfss_log "high refresh enabled (120Hz) for foreground"
-}
+# ---- 自适应刷新率（per-app）-----------------------------------------------
+# 目标：进入已配置的应用时，把系统刷新率锁定到该应用的目标帧率；若该应用未配置
+# （或配置为 auto/空），则锁定到屏幕支持的最高帧率。离开应用还原。
+# 读取顺序：
+#   1. 插件 plugin.conf 的 REFRESH_RATE（数字，如 60/90/120，或 auto/""）
+#   2. 全局 config.conf 的 REFRESH_DEFAULT（auto=最高，或数字）
+# 高刷增强 FORCE_HIGH_REFRESH=1 时：所有场景都锁 120（老行为），优先级最高。
 
-cfss_refresh_restore() {
-    _rf="$CFSS_STATE_DIR/refresh_orig.env"
-    [ -f "$_rf" ] || return 0
-    PEAK=""; MIN=""; MIUI=""
-    . "$_rf"
-    case "${PEAK:-}" in ''|null) settings delete system peak_refresh_rate 2>/dev/null ;; *) settings put system peak_refresh_rate "$PEAK" 2>/dev/null ;; esac
-    case "${MIN:-}" in ''|null) settings delete system min_refresh_rate 2>/dev/null ;; *) settings put system min_refresh_rate "$MIN" 2>/dev/null ;; esac
-    case "${MIUI:-}" in ''|null) ;; *) settings put secure miui_refresh_rate "$MIUI" 2>/dev/null ;; esac
-    # 高刷增强开启时：还原即“回到 120”，不改回原始 90，保证全场景锁定 120Hz
-    if [ "${FORCE_HIGH_REFRESH:-0}" = "1" ]; then
-        settings put system peak_refresh_rate 120 2>/dev/null
-        settings put system min_refresh_rate 120 2>/dev/null
-        settings put secure miui_refresh_rate 120 2>/dev/null
-        rm -f "$_rf"
-        cfss_log "high refresh pinned 120Hz"
+# 屏幕支持的最高可用刷新率（从 dumpsys display 的 supportedRefreshRates 里取最大值）
+cfss_refresh_supported_max() {
+    _sr=$(dumpsys display 2>/dev/null | sed -n 's/.*supportedRefreshRates \[\([^]]*\)\].*/\1/p' | tr '\n' ' ')
+    if [ -n "$_sr" ]; then
+        echo "$_sr" | tr ',' ' ' | awk '{mx=0; for(i=1;i<=NF;i++){v=$i+0.0; if(v>mx) mx=v} if(mx>0) printf "%d", int(mx+0.000001)+0}'
         return 0
     fi
-    rm -f "$_rf"
-    cfss_log "high refresh restored"
+    echo 120
 }
 
+# 归一化刷新率：整数 24..240；auto/空 -> 最高支持
+cfss_refresh_norm() {
+    _v=$(echo "${1:-}" | tr -d '"' | tr -d ' ')
+    case "$_v" in
+        auto|AUTO|''|0|null|disable) cfss_refresh_supported_max; return 0 ;;
+    esac
+    case "$_v" in
+        *[!0-9.]*) echo auto; return 0 ;;
+    esac
+    _n=$(awk -v v="$_v" 'BEGIN{printf "%.0f", v+0.5}')
+    if [ "$_n" -ge 24 ] && [ "$_n" -le 240 ]; then echo "$_n"; else cfss_refresh_supported_max; fi
+}
+
+# 当前应用的刷新率目标：插件 REFRESH_RATE > 全局 REFRESH_DEFAULT > 最高
+cfss_refresh_target() {
+    _pk="${1:-}"
+    if [ "${FORCE_HIGH_REFRESH:-0}" = "1" ]; then echo 120; return 0; fi
+    _rr=""
+    if [ -n "$_pk" ]; then
+        _pdir=$(cfss_find_plugin_dir "$_pk" 2>/dev/null) || _pdir=""
+        if [ -n "$_pdir" ] && [ -f "$_pdir/plugin.conf" ]; then
+            _rr=$(sed -n 's/^REFRESH_RATE=//p' "$_pdir/plugin.conf" 2>/dev/null | head -1)
+        fi
+    fi
+    if [ -z "$_rr" ]; then _rr="${REFRESH_DEFAULT:-auto}"; fi
+    cfss_refresh_norm "$_rr"
+}
+
+# 应用（锁定）目标刷新率。写 settings + cmd display user-preferred-display-mode（若可用）
+# 写系统刷新率（settings 三件套 + 系统首选显示模式 cmd display）；_t 为目标 Hz
+cfss_refresh_do_write() {
+    _t="$1"
+    case "$_t" in ''|*[!0-9]*) return 0 ;; esac
+    # ROM profile: 要写哪些 settings（"namespace:key ..."）
+    _list="${REFRESH_SETTINGS:-system:peak_refresh_rate system:min_refresh_rate}"
+    for _item in $_list; do
+        _ns=${_item%%:*}; _k=${_item#*:}
+        [ -n "$_k" ] && [ "$_k" != "$_item" ] && settings put "$_ns" "$_k" "$_t" 2>/dev/null
+    done
+    # 若 ROM 声明了"智能帧率"键，且它=1，会压过手动刷新率 → 置 0
+    if [ -n "${REFRESH_SMART_FPS_SETTING:-}" ]; then
+        _sns=${REFRESH_SMART_FPS_SETTING%%:*}; _sk=${REFRESH_SMART_FPS_SETTING#*:}
+        [ "$(settings get "$_sns" "$_sk" 2>/dev/null)" = "1" ] && settings put "$_sns" "$_sk" 0 2>/dev/null
+    fi
+    # 系统级首选显示模式（ROM profile 的 REFRESH_DISPLAY_CMD，%W %H %.1f）
+    _w=$(wm size 2>/dev/null | tail -1 | sed -n 's/.*: \([0-9]*\)x\([0-9]*\).*/\1 \2/p')
+    if [ -n "$_w" ] && [ -n "${REFRESH_DISPLAY_CMD:-}" ] && [ -x /system/bin/cmd ]; then
+        set -- $_w
+        _cmd=$(echo "$REFRESH_DISPLAY_CMD" | sed "s/%W/$1/g; s/%H/$2/g" | sed "s/%.1f/$_t.0/g")
+        [ -n "$_cmd" ] && cmd $_cmd >/dev/null 2>&1
+    fi
+    # 校验是否真的生效；若不生效（部分 ROM 的 DMD 对相同值不重新评估），
+    # 用邻近值"扰动"一次 user-preferred-display-mode 再写回目标（REFRESH_NEEDS_NUDGE=1）
+    if [ "${REFRESH_NEEDS_NUDGE:-0}" = "1" ] && [ -n "$_w" ] && [ -x /system/bin/cmd ]; then
+        _cur=$(cfss_refresh_current)
+        if [ "$_cur" != "$_t" ]; then
+            set -- $_w
+            cmd display set-user-preferred-display-mode "$1" "$2" "$((_t + 1)).0" 0 >/dev/null 2>&1
+            cmd display set-user-preferred-display-mode "$1" "$2" "${_t}.0" 0 >/dev/null 2>&1
+        fi
+    fi
+}
+
+cfss_refresh_apply() {
+    _pk="${1:-}"
+    [ "${ADAPTIVE_REFRESH:-1}" = "1" ] || return 0
+    _t=$(cfss_refresh_target "$_pk")
+    case "$_t" in ''|*[!0-9]*) return 0 ;; esac
+    _cur=$(cfss_refresh_current)
+    [ "$_cur" = "$_t" ] && return 0
+    cfss_refresh_do_write "$_t"
+    cfss_log "refresh: locked ${_t}Hz for ${_pk:-system} (ADAPTIVE_REFRESH=1)"
+}
+
+# 读回当前实际生效的刷新率（settings 或 renderFrameRate）
+cfss_refresh_current() {
+    _p=$(dumpsys display 2>/dev/null | sed -n 's/.*renderFrameRate \([0-9.]*\).*/\1/p' | tail -1)
+    _p=$(awk -v v="${_p:-0}" 'BEGIN{printf "%d", int(v+0.000001)}')
+    echo "$_p"
+}
+
+# 还原：回到全局默认（REFRESH_DEFAULT；auto=屏幕最高）或 FORCE_HIGH_REFRESH=1 时锁 120
+cfss_refresh_restore() {
+    [ "${ADAPTIVE_REFRESH:-1}" = "1" ] || return 0
+    if [ "${FORCE_HIGH_REFRESH:-0}" = "1" ]; then
+        cfss_refresh_do_write 120
+        cfss_log "refresh: pinned 120Hz (FORCE_HIGH_REFRESH=1)"
+        return 0
+    fi
+    _t=$(cfss_refresh_norm "${REFRESH_DEFAULT:-auto}")
+    cfss_refresh_do_write "$_t"
+    cfss_log "refresh: restored to ${_t}Hz (no plugin app)"
+}
+
+# 兼容旧调用名
+cfss_refresh_enable() { cfss_refresh_apply "${1:-}"; }
 cfss_adaptive_level_now() {
     _lvl=0
     _af=$(cfss_adaptive_level_file "$1")
@@ -446,7 +602,7 @@ cfss_apply_package() {
         cfss_stop_package "$_pkg"
         return 0
     fi
-    cfss_refresh_enable
+    cfss_refresh_apply "$_pkg"
     if [ "$PLUGIN_TYPE" = "video" ]; then
         # 视频应用不使用 GameManager 降采样基线；若之前残留则还原
         FEATURE_BASELINE=0

@@ -117,6 +117,9 @@ case "$1" in
         _n="${2:-50}"
         [ -f "$CFSS_LOG_DIR/core.log" ] && tail -n "$_n" "$CFSS_LOG_DIR/core.log" || echo "no log yet"
         ;;
+    export-logs)
+        sh "$CFSS_MODULE_DIR/tools/collect_logs.sh" "/sdcard/Download/cfss_universal/logs" "${2:-}"
+        ;;
     doctor)
         sh "$CFSS_MODULE_DIR/tools/doctor.sh"
         ;;

@@ -60,6 +60,8 @@ FRAME_GEN_MULTIPLIER=2
 TARGET_MODE="balanced"
 RAY_TRACING_MODE="off"
 HUD_MASKS="hud_masks.json"
+# 进入本应用时锁定的屏幕刷新率（60/90/120...；auto 或留空 = 屏幕支持的最高帧率）
+REFRESH_RATE="auto"
 ALLOW_ANTICHEAT_INJECTION=0
 
 # 1=仅全屏播放时生效；0=信息流/非全屏也尝试生效
@@ -101,6 +103,8 @@ FRAME_GEN_MULTIPLIER=1
 TARGET_MODE="balanced"
 RAY_TRACING_MODE="off"
 HUD_MASKS="hud_masks.json"
+# 进入本应用时锁定的屏幕刷新率（60/90/120...；auto 或留空 = 屏幕支持的最高帧率）
+REFRESH_RATE="auto"
 ALLOW_ANTICHEAT_INJECTION=0
 PLUGIN_NOTES="由 WebUI/new_plugin.sh 生成：请先进入游戏运行截图采集，再校准 hud_masks.json；有反作弊的在线游戏保持注入禁止。"
 EOF
