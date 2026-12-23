@@ -839,3 +839,43 @@ $M/cfss_rt --seconds 10 --stats-every 60 --stats-file /data/local/tmp/rt_stats.t
 # 3) 强制 CPU 导入 / lock 交叉验证
 $M/cfss_rt --seconds 5 --overlay none --import cpu --present lock --dump-frame 10 --out /data/local/tmp/rt
 ```
+
+---
+
+## 第十轮（r10）：vflip 默认 1 + GPU sr_lite 超分直通 + HUD 掩码 + stats 落盘 data/log + rt_ctl.sh
+
+### 1. `--vflip` 默认值改为 1（r9 实测：ExternalOES 的 v 方向）。
+启动日志会打印 `vflip default = 1 (round 10; ExternalOES v direction on this device)`；需要时仍可 `--vflip 0`。
+
+### 2. GPU `sr_lite` 超分通道（不依赖 NPU，先做“看得见”的增强）
+`--sr lite`（默认 `off`）在 cfss_rt 管线里加第二趟：
+`源帧 → FBO(原图 g_coltex) → glBlitFramebuffer 0.5x 降采样到 srDown(W/2×H/2) → sr_lite.frag(Catmull-Rom 4×4 + 方向性斜坡锐化 + 双带限幅，与 cfss_gpu 同源) → 全分辨率 FBO(g_coltex2) → dump / overlay 呈现`。
+- 参数 `--sr-sharp 0.35 --sr-ring-lo 1.35 --sr-ring-hi 2.35` 透传 shader uniform。
+- dump 与 overlay 读的都是**输出** FBO：`dump frame N: … (readback from FBO, sr=1)`；`sr pass glError 0x…` 会出现在 failures/tex 计数里。
+- 坐标约定与 sr_lite.frag 相同（vUv 0..1，源像素中心为整数），降采样用 GL_LINEAR blit。
+
+### 3. HUD 掩码（`hud_mask.frag` 的等价逻辑，内置在 sr_lite shader 里）
+- `--hud-masks <plugins/<pkg>/hud_masks.json>`（`{"masks":[[x0,y0,x1,y1],…]}` 或 `[{"x0":…,"y0":…,"x1":…,"y1":…},…]`，>1.5 的值按像素归一化；归一化以图像顶行为 y=0，shader 内 `huv.y = 1 - vUv.y` 转换）
+- `--hud "x0,y0,x1,y1;x0,y0,x1,y1"` 行内指定，最多 16 个；掩码内输出**原图全分辨率像素**（uOrig），不参与超分。
+- 通道未接 NPU 之前 HUD 掩码对 sr_lite 输出生效。
+
+### 4. 日志/统计落盘
+- `--stats-file <path>`；未指定时若 `<module>/data/log/` 存在则自动写 `<module>/data/log/cfss_rt_stats.txt`（每次 run 追加）。
+- 新增 `rt_ctl.sh {start|stop|status} [args]`：读 `CFSS_FEATURE_SUPERRES`（1→`--sr lite`）、`CFSS_HUD_MASKS`（文件存在→`--hud-masks`），后台拉起 `cfss_rt`，日志 `<module>/data/log/cfss_rt.log`，pid `/data/local/tmp/cfss_rt.pid`。`common/core.sh` 的 `cfss_apply_package` 可在前台包匹配时 `rt_ctl.sh start`、切走时 `rt_ctl.sh stop`（模块脚本不在本包内，需你在设备侧把这两行挂上）。
+
+### 5. 本轮未接：NPU `flow_mem` / `sr_mem` + warp_blend 插帧
+等 `--sr lite` 与 overlay 回显、HUD 掩码在设备上确认后，下一轮在 worker 里按帧调 `flow_mem`（128×256×6 f32）并用 warp_blend shader 合成（延迟预算：sr_mem 1.9ms / flow_mem 6.3ms）。
+
+### 6. 设备验证
+```sh
+M=/data/adb/modules/cfss_universal/backends/qcom_npu
+# 1) 默认 vflip=1 + sr_lite，看 dump 是否非黑 & 镜像方向正常
+$M/cfss_rt --seconds 5 --overlay none --sr lite --dump-frame 30 --out /data/local/tmp/rt
+# 2) overlay + sr_lite + stats 落盘
+$M/cfss_rt --seconds 10 --sr lite --stats-every 60 --dump-frame 30 --out /data/local/tmp/rt
+# 3) HUD 掩码（示例：左上 25% 方块保持原像素）
+$M/cfss_rt --seconds 5 --overlay none --sr lite --hud "0,0,0.25,0.25" --dump-frame 30 --out /data/local/tmp/rt
+# 4) 生命周期脚本
+$M/rt_ctl.sh start; sleep 3; $M/rt_ctl.sh status; $M/rt_ctl.sh stop
+```
+产物：`cfss_rt.jar` 12046 B、`libcfss_rt.so` 26936 B、`cfss_rt`（未变）、新增 `rt_ctl.sh`。

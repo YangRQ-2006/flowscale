@@ -11,6 +11,8 @@
  * Usage (see the `cfss_rt` wrapper script):
  *   cfss_rt --seconds 10 [--frames N] [--overlay layer|none] [--vflip 0|1]
  *           [--import auto|egl|cpu] [--present auto|swap|lock]
+ *           [--sr off|lite] [--sr-sharp 0.35 --sr-ring-lo 1.35 --sr-ring-hi 2.35]
+ *           [--hud-masks <hud_masks.json> | --hud "x0,y0,x1,y1;..."]
  *           [--out /data/local/tmp/rt_out --dump-frame 30]
  *           [--stats-every 60] [--stats-file /data/local/tmp/rt_stats.txt]
  *           [--w 1220 --h 2656] [--lib /.../libcfss_rt.so]
@@ -194,9 +196,92 @@ public class CfssRt {
         try { Surface s = (Surface) ov[1]; if (s != null) s.release(); } catch (Throwable t) { log("overlay surface release: " + chain(t)); }
     }
 
+    /* ------------------------------------------------ HUD masks (same convention as cfss_gpu) */
+    private static void addHud(float[] rects, int[] n, float x0, float y0, float x1, float y1, int W, int H) {
+        if (n[0] >= 16) return;
+        if (Math.abs(x0) > 1.5f || Math.abs(x1) > 1.5f) { x0 /= W; x1 /= W; }
+        if (Math.abs(y0) > 1.5f || Math.abs(y1) > 1.5f) { y0 /= H; y1 /= H; }
+        float lo_x = Math.max(0f, Math.min(1f, Math.min(x0, x1))), hi_x = Math.max(0f, Math.min(1f, Math.max(x0, x1)));
+        float lo_y = Math.max(0f, Math.min(1f, Math.min(y0, y1))), hi_y = Math.max(0f, Math.min(1f, Math.max(y0, y1)));
+        int i = n[0] * 4;
+        rects[i] = lo_x; rects[i + 1] = lo_y; rects[i + 2] = hi_x; rects[i + 3] = hi_y;
+        n[0]++;
+    }
+
+    private static String readText(String path) {
+        try {
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            java.io.FileInputStream in = new java.io.FileInputStream(path);
+            byte[] b = new byte[8192]; int r;
+            while ((r = in.read(b)) > 0) bo.write(b, 0, r);
+            in.close();
+            return new String(bo.toByteArray(), "UTF-8");
+        } catch (Throwable t) { log("readText " + path + ": " + chain(t)); return null; }
+    }
+
+    /* {"masks":[[x0,y0,x1,y1],...]}  or  [{"x0":..,"y0":..,"x1":..,"y1":..},...] ; >1.5 => pixels */
+    private static int loadHudJson(String path, float[] rects, int[] n, int W, int H) {
+        String buf = readText(path);
+        if (buf == null) return 0;
+        int start = n[0], found = 0;
+        int p = 0;
+        while ((p = buf.indexOf("\"x0\"", p)) >= 0 && n[0] < 16) {
+            float x0 = numAfter(buf, p, "\"x0\"", 64), y0 = numAfter(buf, p, "\"y0\"", 256);
+            float x1 = numAfter(buf, p, "\"x1\"", 512), y1 = numAfter(buf, p, "\"y1\"", 768);
+            if (!Float.isNaN(x0) && !Float.isNaN(y0) && !Float.isNaN(x1) && !Float.isNaN(y1)) { addHud(rects, n, x0, y0, x1, y1, W, H); found++; }
+            p += 4;
+        }
+        if (found == 0) {
+            p = 0;
+            while ((p = buf.indexOf('[', p)) >= 0 && n[0] < 16) {
+                int q = buf.indexOf(']', p);
+                if (q < 0) break;
+                String inner = buf.substring(p + 1, q).trim();
+                String[] parts = inner.split(",");
+                if (parts.length == 4) {
+                    try {
+                        float a = Float.parseFloat(parts[0].trim()), b = Float.parseFloat(parts[1].trim());
+                        float c = Float.parseFloat(parts[2].trim()), d = Float.parseFloat(parts[3].trim());
+                        addHud(rects, n, a, b, c, d, W, H); found++;
+                        p = q + 1; continue;
+                    } catch (Throwable ignored) {}
+                }
+                p++;
+            }
+        }
+        log("hud masks from " + path + ": " + (n[0] - start) + " rect(s)");
+        return n[0] - start;
+    }
+
+    private static float numAfter(String buf, int p, String key, int maxscan) {
+        int k = buf.indexOf(key, p);
+        if (k < 0 || k - p > maxscan) return Float.NaN;
+        int c = buf.indexOf(':', k + key.length());
+        if (c < 0) return Float.NaN;
+        int i = c + 1;
+        while (i < buf.length() && (buf.charAt(i) == ' ' || buf.charAt(i) == '\t' || buf.charAt(i) == '\n')) i++;
+        int j = i;
+        while (j < buf.length() && "-+0123456789.eE".indexOf(buf.charAt(j)) >= 0) j++;
+        try { return Float.parseFloat(buf.substring(i, j)); } catch (Throwable t) { return Float.NaN; }
+    }
+
+    private static void parseHudInline(String s, float[] rects, int[] n, int W, int H) {
+        for (String tok : s.split(";")) {
+            String[] p = tok.split(",");
+            if (p.length != 4) continue;
+            try {
+                addHud(rects, n, Float.parseFloat(p[0].trim()), Float.parseFloat(p[1].trim()),
+                        Float.parseFloat(p[2].trim()), Float.parseFloat(p[3].trim()), W, H);
+            } catch (Throwable ignored) {}
+        }
+        log("hud inline: " + n[0] + " rect(s)");
+    }
+
     /* ------------------------------------------------ JNI */
     private static native int nativeInit(Object overlaySurface, int w, int h, int mode, int flip,
-                                         String dumpPath, int dumpFrame, int importMode, int presentMode);
+                                         String dumpPath, int dumpFrame, int importMode, int presentMode,
+                                         int srMode, float srSharp, float srRingLo, float srRingHi,
+                                         float[] hudRects, int hudN);
     private static native int nativeAttach();
     private static native long nativeFrame(Object hardwareBuffer, long ptsNs, int idx);
     private static native int nativeGetFailCounts(int[] out);
@@ -259,7 +344,9 @@ public class CfssRt {
         String overlay = "layer";
         String impArg = "auto", presArg = "auto";
         double seconds = 10.0;
-        int maxFrames = 0, w = 0, h = 0, vflip = 0, dumpFrame = -1, statsEvery = 60;
+        int maxFrames = 0, w = 0, h = 0, vflip = 1, dumpFrame = -1, statsEvery = 60;  /* round 10: vflip default 1 */
+        String srArg = "off", hudJson = null, hudInline = null;
+        float srSharp = 0.35f, srLo = 1.35f, srHi = 2.35f;
         for (int i = 0; i < args.length; i++) {
             if (args[i].equals("--lib") && i + 1 < args.length) lib = args[++i];
             else if (args[i].equals("--out") && i + 1 < args.length) outDir = args[++i];
@@ -274,12 +361,27 @@ public class CfssRt {
             else if (args[i].equals("--present") && i + 1 < args.length) presArg = args[++i];
             else if (args[i].equals("--w") && i + 1 < args.length) w = Integer.parseInt(args[++i]);
             else if (args[i].equals("--h") && i + 1 < args.length) h = Integer.parseInt(args[++i]);
+            else if (args[i].equals("--sr") && i + 1 < args.length) srArg = args[++i];
+            else if (args[i].equals("--sr-sharp") && i + 1 < args.length) srSharp = Float.parseFloat(args[++i]);
+            else if (args[i].equals("--sr-ring-lo") && i + 1 < args.length) srLo = Float.parseFloat(args[++i]);
+            else if (args[i].equals("--sr-ring-hi") && i + 1 < args.length) srHi = Float.parseFloat(args[++i]);
+            else if (args[i].equals("--hud-masks") && i + 1 < args.length) hudJson = args[++i];
+            else if (args[i].equals("--hud") && i + 1 < args.length) hudInline = args[++i];
+        }
+        if (sStatsFile == null) {
+            /* default: <module>/data/log/cfss_rt_stats.txt when the module log dir exists */
+            try {
+                java.io.File libDir = new java.io.File(lib).getAbsoluteFile().getParentFile();
+                java.io.File logDir = new java.io.File(new java.io.File(libDir.getParentFile().getParentFile(), "data"), "log");
+                if (logDir.isDirectory()) sStatsFile = new java.io.File(logDir, "cfss_rt_stats.txt").getAbsolutePath();
+            } catch (Throwable ignored) {}
         }
         if (lib == null) { log("--lib <path to libcfss_rt.so> is required"); System.exit(2); }
         int impMode = impArg.equals("egl") ? 1 : (impArg.equals("cpu") ? 2 : 0);
         int presMode = presArg.equals("swap") ? 1 : (presArg.equals("lock") ? 2 : 0);
         System.load(lib);
         log("loaded " + lib + " sdk=" + android.os.Build.VERSION.SDK_INT + " release=" + android.os.Build.VERSION.RELEASE);
+        log("vflip default = 1 (round 10; ExternalOES v direction on this device)");
         ensureMainLooper();
         Object ctx = systemContext();
         if (!isInteractive(ctx)) {
@@ -296,8 +398,13 @@ public class CfssRt {
                 if (m != null && m.densityDpi > 0) dpi = m.densityDpi;
             } catch (Throwable t) { log("dpi default: " + chain(t)); }
         }
+        int srMode = srArg.equals("lite") ? 1 : 0;
+        float[] hudRects = new float[64]; int[] hudN = new int[]{0};
+        if (hudJson != null) loadHudJson(hudJson, hudRects, hudN, w, h);
+        if (hudInline != null) parseHudInline(hudInline, hudRects, hudN, w, h);
         log("target " + w + "x" + h + " dpi=" + dpi + " overlay=" + overlay + " vflip=" + vflip
-                + " import=" + impArg + " present=" + presArg + " seconds=" + seconds + " maxFrames=" + maxFrames);
+                + " import=" + impArg + " present=" + presArg + " sr=" + srArg + " hud=" + hudN[0]
+                + " seconds=" + seconds + " maxFrames=" + maxFrames + " statsFile=" + (sStatsFile == null ? "(none)" : sStatsFile));
 
         sReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
         try {
@@ -316,7 +423,8 @@ public class CfssRt {
             if (ovSurf == null) log("overlay unavailable -> running offscreen (no visible output)");
         }
         String dumpPath = (dumpFrame >= 0) ? (outDir + "/rt_dump.ppm") : null;
-        int rc = nativeInit(ovSurf, w, h, 0, vflip, dumpPath, dumpFrame, impMode, presMode);
+        int rc = nativeInit(ovSurf, w, h, 0, vflip, dumpPath, dumpFrame, impMode, presMode,
+                srMode, srSharp, srLo, srHi, hudRects, hudN[0]);
         if (rc != 0) { log("nativeInit failed rc=" + rc); System.exit(2); }
 
         final ImageReader fReader = sReader;
