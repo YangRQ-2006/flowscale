@@ -31,6 +31,11 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 
 #define LOGI(...) do { fprintf(stderr, "[cfss_rt] " __VA_ARGS__); fputc('\n', stderr); } while (0)
 
@@ -191,6 +196,94 @@ static const char* FRAG_SR_FAST =
   "  s = clamp(s, mid - uRingLo * halfSpan, mid + uRingLo * halfSpan);\n"
   "  oColor = vec4(clamp(s, 0.0, 1.0), 1.0);\n"
   "}\n";
+
+/* ---- round 14: CFTSR temporal SR (warp prev TSR with NPU flow + fuse + detail) ---- */
+static const char* FRAG_TSR =
+  "#version 300 es\n"
+  "precision highp float;\n"
+  "uniform sampler2D uSR;\n"
+  "uniform sampler2D uPrev;\n"
+  "uniform sampler2D uPrevVar;\n"
+  "uniform sampler2D uFlow;\n"
+  "uniform vec2  uSize;\n"
+  "uniform vec2  uFlowSize;\n"
+  "uniform float uTau;\n"
+  "uniform float uAlphaMax;\n"
+  "uniform float uDetailK;\n"
+  "uniform int   uUseFlow;\n"
+  "uniform int   uFirst;\n"
+  "uniform vec4  uHud[16];\n"
+  "uniform int   uHudCount;\n"
+  "in  vec2 vUv;\n"
+  "out vec4 oColor;\n"
+  "out float oVar;\n"
+  "void main() {\n"
+  "  vec3 sr = texture(uSR, vUv).rgb;\n"
+  "  if (uHudCount > 0) {\n"
+  "    vec2 huv = vec2(vUv.x, 1.0 - vUv.y);\n"
+  "    for (int i = 0; i < 16; i++) {\n"
+  "      if (i >= uHudCount) break;\n"
+  "      vec4 r = uHud[i];\n"
+  "      if (huv.x >= r.x && huv.x <= r.z && huv.y >= r.y && huv.y <= r.w) { oColor = vec4(sr, 1.0); oVar = 0.0; return; }\n"
+  "    }\n"
+  "  }\n"
+  "  vec2 px = 1.0 / uSize;\n"
+  "  vec3 nl = texture(uSR, vUv + vec2(-px.x, 0.0)).rgb;\n"
+  "  vec3 nr = texture(uSR, vUv + vec2( px.x, 0.0)).rgb;\n"
+  "  vec3 nu = texture(uSR, vUv + vec2(0.0, -px.y)).rgb;\n"
+  "  vec3 nd = texture(uSR, vUv + vec2(0.0,  px.y)).rgb;\n"
+  "  vec3 blur = 0.25 * (nl + nr + nu + nd);\n"
+  "  vec3 detail = sr - blur;\n"
+  "  vec3 cmin = min(sr, min(min(nl, nr), min(nu, nd)));\n"
+  "  vec3 cmax = max(sr, max(max(nl, nr), max(nu, nd)));\n"
+  "  if (uFirst == 1 || uUseFlow == 0) {\n"
+  "    oColor = vec4(clamp(sr + uDetailK * detail, 0.0, 1.0), 1.0);\n"
+  "    oVar = 0.0;\n"
+  "    return;\n"
+  "  }\n"
+  "  vec2 f = texture(uFlow, vUv).rg;\n"
+  "  vec2 d = f * uSize / uFlowSize;\n"
+  "  float dl = length(d);\n"
+  "  if (dl > 64.0) d *= 64.0 / max(dl, 1e-6);\n"
+  "  vec2 suv = vUv - d * px;\n"
+  "  float valid = step(0.0, suv.x) * step(suv.x, 1.0) * step(0.0, suv.y) * step(suv.y, 1.0);\n"
+  "  vec2 cuv = clamp(suv, 0.0, 1.0);\n"
+  "  vec3 warped = texture(uPrev, cuv).rgb;\n"
+  "  float wv = texture(uPrevVar, cuv).r;\n"
+  "  vec3 diff = sr - warped;\n"
+  "  float dm = abs(dot(diff, vec3(0.3333)));\n"
+  "  float tau = uTau;\n"
+  "  float w = uAlphaMax / (1.0 + (dm / tau) * (dm / tau)) / (1.0 + 0.5 * wv / (tau * tau));\n"
+  "  w *= valid;\n"
+  "  vec3 tsr = mix(sr, warped, w);\n"
+  "  vec3 margin = vec3(0.02);\n"
+  "  tsr = clamp(tsr, cmin - margin, cmax + margin);\n"
+  "  float varCur = 0.85 * wv + 0.15 * dot(diff, diff) / 3.0;\n"
+  "  tsr = tsr + uDetailK * detail;\n"
+  "  oColor = vec4(clamp(tsr, 0.0, 1.0), 1.0);\n"
+  "  oVar = clamp(varCur, 0.0, 1.0);\n"
+  "}\n";
+
+static int g_tsr_mode = 0;
+static float g_tsr_tau = 0.030f, g_tsr_amax = 0.5f, g_tsr_detail = 0.5f;
+static GLuint g_progTSR = 0, g_tsrTex[2] = {0,0}, g_tsrVar[2] = {0,0}, g_tsrFbo[2] = {0,0};
+static int g_tsr_cur = 0, g_tsr_have_prev = 0;
+static GLint g_uTSR_SR=-1, g_uTSR_Prev=-1, g_uTSR_Var=-1, g_uTSR_Flow=-1, g_uTSR_Size=-1, g_uTSR_FlowSize=-1;
+static GLint g_uTSR_Tau=-1, g_uTSR_Amax=-1, g_uTSR_Detail=-1, g_uTSR_UseFlow=-1, g_uTSR_First=-1, g_uTSR_Hud=-1, g_uTSR_HudN=-1;
+static double g_tsr_us_sum = 0.0; static int g_tsr_calls = 0;
+static double g_flow_us_sum = 0.0; static int g_flow_calls = 0; static int g_flow_fail = 0;
+
+#define FLOW_FW 256
+#define FLOW_FH 128
+static int g_npu_fd = -1;
+static char g_flow_shm_path[512] = {0};
+static void* g_flow_map = NULL; static size_t g_flow_map_len = 0;
+static float* g_lr_prev = NULL;
+static float* g_lr_cur = NULL;
+static float* g_flow_data = NULL;
+static unsigned char* g_lr_bytes = NULL;
+static int g_lr_have_prev = 0;
+static GLuint g_flowTex = 0, g_lrTex = 0, g_lrFbo = 0;
 static EGLDisplay g_dpy = EGL_NO_DISPLAY;
 static EGLContext g_ctx = EGL_NO_CONTEXT;
 static EGLSurface g_winsurf = EGL_NO_SURFACE;   /* overlay window surface (swap path) */
@@ -358,6 +451,80 @@ static int init_gl(void) {
     LOGI("sr_lite pass ready: src %dx%d (down=%.3f) -> out %dx%d sharp=%.2f ringLo=%.2f ringHi=%.2f hud=%d",
          hw, hh, g_sr_down, g_w, g_h, g_sr_sharp, g_sr_lo, g_sr_hi, g_hud_n);
   }
+
+  if (g_tsr_mode) {
+    GLint d1 = -1, d2 = -1;
+    g_progTSR = link_prog(FRAG_TSR, &d1, &d2);
+    if (!g_progTSR) { LOGI("tsr program failed"); return -4; }
+    g_uTSR_SR  = glGetUniformLocation(g_progTSR, "uSR");
+    g_uTSR_Prev= glGetUniformLocation(g_progTSR, "uPrev");
+    g_uTSR_Var = glGetUniformLocation(g_progTSR, "uPrevVar");
+    g_uTSR_Flow= glGetUniformLocation(g_progTSR, "uFlow");
+    g_uTSR_Size= glGetUniformLocation(g_progTSR, "uSize");
+    g_uTSR_FlowSize = glGetUniformLocation(g_progTSR, "uFlowSize");
+    g_uTSR_Tau = glGetUniformLocation(g_progTSR, "uTau");
+    g_uTSR_Amax= glGetUniformLocation(g_progTSR, "uAlphaMax");
+    g_uTSR_Detail = glGetUniformLocation(g_progTSR, "uDetailK");
+    g_uTSR_UseFlow= glGetUniformLocation(g_progTSR, "uUseFlow");
+    g_uTSR_First = glGetUniformLocation(g_progTSR, "uFirst");
+    g_uTSR_Hud = glGetUniformLocation(g_progTSR, "uHud[0]");
+    if (g_uTSR_Hud < 0) g_uTSR_Hud = glGetUniformLocation(g_progTSR, "uHud");
+    g_uTSR_HudN = glGetUniformLocation(g_progTSR, "uHudCount");
+    LOGI("tsr uniforms: uSR=%d uPrev=%d uPrevVar=%d uFlow=%d uSize=%d uFlowSize=%d uTau=%d aMax=%d detail=%d useFlow=%d first=%d hud=%d hudN=%d",
+         g_uTSR_SR, g_uTSR_Prev, g_uTSR_Var, g_uTSR_Flow, g_uTSR_Size, g_uTSR_FlowSize, g_uTSR_Tau, g_uTSR_Amax,
+         g_uTSR_Detail, g_uTSR_UseFlow, g_uTSR_First, g_uTSR_Hud, g_uTSR_HudN);
+    if (g_uTSR_SR < 0 || g_uTSR_Prev < 0 || g_uTSR_Size < 0 || g_uTSR_Flow < 0) { LOGI("tsr: MISSING uniform"); return -4; }
+    for (int i = 0; i < 2; i++) {
+      glGenTextures(1, &g_tsrTex[i]);
+      glBindTexture(GL_TEXTURE_2D, g_tsrTex[i]);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, g_w, g_h, 0, GL_RGBA, GL_HALF_FLOAT, NULL);
+      glGenTextures(1, &g_tsrVar[i]);
+      glBindTexture(GL_TEXTURE_2D, g_tsrVar[i]);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_R16F, g_w, g_h, 0, GL_RED, GL_HALF_FLOAT, NULL);
+      glGenFramebuffers(1, &g_tsrFbo[i]);
+      glBindFramebuffer(GL_FRAMEBUFFER, g_tsrFbo[i]);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_tsrTex[i], 0);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, g_tsrVar[i], 0);
+      GLenum bufs[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+      glDrawBuffers(2, bufs);
+      st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+      if (st != GL_FRAMEBUFFER_COMPLETE) { LOGI("tsr FBO[%d] incomplete 0x%x", i, st); glBindFramebuffer(GL_FRAMEBUFFER, 0); return -4; }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glGenTextures(1, &g_flowTex);
+    glBindTexture(GL_TEXTURE_2D, g_flowTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RG16F, FLOW_FW, FLOW_FH, 0, GL_RG, GL_FLOAT, NULL);
+    glGenTextures(1, &g_lrTex);
+    glBindTexture(GL_TEXTURE_2D, g_lrTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, FLOW_FW, FLOW_FH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &g_lrFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_lrFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_lrTex, 0);
+    st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (st != GL_FRAMEBUFFER_COMPLETE) { LOGI("lr FBO incomplete 0x%x", st); return -4; }
+    g_lr_prev = (float*)calloc((size_t)FLOW_FW * FLOW_FH * 3u, sizeof(float));
+    g_lr_cur  = (float*)calloc((size_t)FLOW_FW * FLOW_FH * 3u, sizeof(float));
+    g_flow_data = (float*)calloc((size_t)FLOW_FW * FLOW_FH * 2u, sizeof(float));
+    g_lr_bytes = (unsigned char*)calloc((size_t)FLOW_FW * FLOW_FH * 4u, 1);
+    if (!g_lr_prev || !g_lr_cur || !g_flow_data || !g_lr_bytes) { LOGI("tsr: OOM buffers"); return -4; }
+    LOGI("tsr pass ready: tau=%.3f alphaMax=%.2f detail=%.2f flow=%dx%d npu=%s", g_tsr_tau, g_tsr_amax, g_tsr_detail,
+         FLOW_FW, FLOW_FH, g_npu_fd >= 0 ? "connected" : "OFF (zero flow)");
+  }
   return 0;
 }
 
@@ -399,6 +566,7 @@ JNIEXPORT jint JNICALL Java_CfssRt_nativeInit(JNIEnv* env, jclass clazz, jobject
                                               jstring dumpPath, jint dumpFrame, jint importMode, jint presentMode,
                                               jint srMode, jint srQuality, jfloat srSharp, jfloat srLo, jfloat srHi,
                                               jfloat srDown, jint swapInterval,
+                                              jint tsrMode, jfloat tsrTau, jfloat tsrAmax, jfloat tsrDetail,
                                               jfloatArray hudRects, jint hudN) {
   (void)clazz; (void)mode;
   g_w = w; g_h = h; g_flip = flip; g_dump_frame = dumpFrame;
@@ -406,6 +574,7 @@ JNIEXPORT jint JNICALL Java_CfssRt_nativeInit(JNIEnv* env, jclass clazz, jobject
   g_sr_mode = srMode; g_sr_quality = srQuality; g_sr_sharp = srSharp; g_sr_lo = srLo; g_sr_hi = srHi;
   g_sr_down = (srDown < 0.25f) ? 0.25f : (srDown > 1.0f ? 1.0f : srDown);
   g_swap_interval = swapInterval;
+  g_tsr_mode = tsrMode; g_tsr_tau = tsrTau > 0 ? tsrTau : 0.030f; g_tsr_amax = tsrAmax; g_tsr_detail = tsrDetail;
   g_hud_n = 0;
   if (hudRects != NULL && hudN > 0) {
     jsize len = (*env)->GetArrayLength(env, hudRects);
@@ -522,6 +691,117 @@ static int import_cpu(JNIEnv* env, jobject hbObj) {
   return 0;
 }
 
+
+/* ---- NPU flow client (qnn_runner unix socket: "flow_mem <shm>" -> "ok <ms>") ---- */
+static int npu_recv_line(int fd, char* buf, size_t n) {
+  size_t got = 0;
+  while (got + 1 < n) {
+    ssize_t r = recv(fd, buf + got, n - 1 - got, 0);
+    if (r <= 0) { if (errno == EINTR) continue; return -1; }
+    got += (size_t)r; buf[got] = 0;
+    if (memchr(buf, '\n', got)) return 0;
+  }
+  return -1;
+}
+
+JNIEXPORT jint JNICALL Java_CfssRt_nativeNpuInit(JNIEnv* env, jclass clazz, jstring sockPath, jstring shmDir) {
+  (void)clazz;
+  const char* sp = (*env)->GetStringUTFChars(env, sockPath, NULL);
+  const char* dp = (*env)->GetStringUTFChars(env, shmDir, NULL);
+  int rc = -1;
+  if (sp && dp && sp[0] && g_npu_fd < 0) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un addr; memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sp);
+    if (fd >= 0 && connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
+      g_npu_fd = fd;
+      snprintf(g_flow_shm_path, sizeof(g_flow_shm_path), "%s/cfss_rt_flow.bin", dp);
+      size_t need = (size_t)(FLOW_FW * FLOW_FH * 6 + FLOW_FW * FLOW_FH * 2) * sizeof(float);
+      int mf = open(g_flow_shm_path, O_RDWR | O_CREAT, 0666);
+      if (mf >= 0) {
+        if (ftruncate(mf, (off_t)need) != 0) { struct stat stt; if (fstat(mf, &stt) != 0 || (size_t)stt.st_size < need) { close(mf); mf = -1; } }
+        if (mf >= 0) {
+          void* m = mmap(NULL, need, PROT_READ | PROT_WRITE, MAP_SHARED, mf, 0);
+          close(mf);
+          if (m != MAP_FAILED) { g_flow_map = m; g_flow_map_len = need; rc = 0; }
+        }
+      }
+      if (rc != 0) { close(g_npu_fd); g_npu_fd = -1; LOGI("npu: shm map %s failed: %s", g_flow_shm_path, strerror(errno)); }
+    } else {
+      if (fd >= 0) close(fd);
+      LOGI("npu: connect %s failed: %s", sp, strerror(errno));
+    }
+  }
+  if (sp) (*env)->ReleaseStringUTFChars(env, sockPath, sp);
+  if (dp) (*env)->ReleaseStringUTFChars(env, shmDir, dp);
+  LOGI("npu flow init: rc=%d shm=%s", rc, g_flow_shm_path);
+  return rc;
+}
+
+static int tsr_grab_lowres(void) {
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fbo);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_lrFbo);
+  glBlitFramebuffer(0, 0, g_w, g_h, 0, 0, FLOW_FW, FLOW_FH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+  GLenum e = glGetError();
+  if (e != GL_NO_ERROR) { if (g_flow_fail++ < 3) LOGI("tsr grab blit glError 0x%x", e); return -1; }
+  glBindFramebuffer(GL_FRAMEBUFFER, g_lrFbo);
+  glReadPixels(0, 0, FLOW_FW, FLOW_FH, GL_RGBA, GL_UNSIGNED_BYTE, g_lr_bytes);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  if (glGetError() != GL_NO_ERROR) { if (g_flow_fail++ < 3) LOGI("tsr grab readPixels error"); return -2; }
+  int n = FLOW_FW * FLOW_FH;
+  for (int i = 0; i < n; i++) {
+    g_lr_cur[i * 3 + 0] = (float)g_lr_bytes[i * 4 + 0] * (1.0f / 255.0f);
+    g_lr_cur[i * 3 + 1] = (float)g_lr_bytes[i * 4 + 1] * (1.0f / 255.0f);
+    g_lr_cur[i * 3 + 2] = (float)g_lr_bytes[i * 4 + 2] * (1.0f / 255.0f);
+  }
+  return 0;
+}
+
+static int tsr_run_flow(void) {
+  int n = FLOW_FW * FLOW_FH;
+  int ok = 0;
+  if (g_npu_fd >= 0 && g_flow_map != NULL && g_lr_have_prev) {
+    double t0 = now_us();
+    float* in = (float*)g_flow_map;
+    float* out = in + (size_t)n * 6u;
+    for (int i = 0; i < n; i++) {
+      in[i * 6 + 0] = g_lr_prev[i * 3 + 0]; in[i * 6 + 1] = g_lr_prev[i * 3 + 1]; in[i * 6 + 2] = g_lr_prev[i * 3 + 2];
+      in[i * 6 + 3] = g_lr_cur[i * 3 + 0];  in[i * 6 + 4] = g_lr_cur[i * 3 + 1];  in[i * 6 + 5] = g_lr_cur[i * 3 + 2];
+    }
+    char line[600]; char resp[256]; resp[0] = 0;
+    int ln = snprintf(line, sizeof(line), "flow_mem %s\n", g_flow_shm_path);
+    if (send(g_npu_fd, line, (size_t)ln, 0) == ln && npu_recv_line(g_npu_fd, resp, sizeof(resp)) == 0 && strncmp(resp, "ok", 2) == 0) {
+      memcpy(g_flow_data, out, (size_t)n * 2u * sizeof(float));
+      glBindTexture(GL_TEXTURE_2D, g_flowTex);
+      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, FLOW_FW, FLOW_FH, GL_RG, GL_FLOAT, g_flow_data);
+      ok = 1;
+      g_flow_us_sum += now_us() - t0; g_flow_calls++;
+    } else {
+      if (g_flow_fail++ < 3) LOGI("tsr flow_mem failed (resp=%s)", resp);
+    }
+  }
+  memcpy(g_lr_prev, g_lr_cur, (size_t)n * 3u * sizeof(float));
+  g_lr_have_prev = 1;
+  return ok;
+}
+
+JNIEXPORT jdouble JNICALL Java_CfssRt_nativeGetTsrMs(JNIEnv* env, jclass clazz) {
+  (void)env; (void)clazz;
+  return g_tsr_calls > 0 ? (g_tsr_us_sum / (double)g_tsr_calls) / 1000.0 : 0.0;
+}
+JNIEXPORT jdouble JNICALL Java_CfssRt_nativeGetFlowMs(JNIEnv* env, jclass clazz) {
+  (void)env; (void)clazz;
+  return g_flow_calls > 0 ? (g_flow_us_sum / (double)g_flow_calls) / 1000.0 : 0.0;
+}
+JNIEXPORT jint JNICALL Java_CfssRt_nativeGetFlowStats(JNIEnv* env, jclass clazz, jintArray out) {
+  (void)env; (void)clazz;
+  if (!out) return 0;
+  jint v[2] = { g_flow_calls, g_flow_fail };
+  (*env)->SetIntArrayRegion(env, out, 0, 2, v);
+  return 0;
+}
+
 JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobject hbObj, jlong ptsNs, jint idx) {
   (void)clazz; (void)ptsNs;
   double t0 = now_us();
@@ -547,7 +827,7 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
   /* round 13: when the overlay EGL window surface is current, render the FINAL pass straight into
    * the default framebuffer (0) -- no full-screen FBO -> window glBlitFramebuffer, no vsync wait
    * (eglSwapInterval(0)).  Lock-present / offscreen keep FBO targets for dump + readback. */
-  int direct_win = (g_use_win && g_present != 2);
+  int direct_win = (g_use_win && g_present != 2) && !g_tsr_mode;
   GLuint draw_fbo = (!g_sr_mode && direct_win) ? 0 : g_fbo;
 
   /* ---- draw source -> FBO (g_coltex) or directly to window 0 ---- */
@@ -612,6 +892,59 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
     if (e2 != GL_NO_ERROR) { g_fail_tex++; if (g_fail_tex <= 3) LOGI("sr pass glError 0x%x (frame %d)", e2, idx); }
   }
 
+  /* ---- round 14: CFTSR temporal pass (NPU flow -> warp prev TSR -> fuse -> detail) ---- */
+  if (g_tsr_mode) {
+    double t_tsr0 = now_us();
+    int use_flow = 0;
+    int first = !g_tsr_have_prev;
+    int grab = tsr_grab_lowres();
+    if (grab == 0) use_flow = tsr_run_flow();
+    else { g_lr_have_prev = 0; }
+    int wsrc = g_sr_mode ? g_coltex2 : g_coltex;
+    glBindFramebuffer(GL_FRAMEBUFFER, g_tsrFbo[g_tsr_cur]);
+    glDrawBuffers(2, (const GLenum[2]){ GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 });
+    glViewport(0, 0, g_w, g_h);
+    glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_SCISSOR_TEST);
+    glUseProgram(g_progTSR);
+    glUniform1i(g_uTSR_SR, 0); glUniform1i(g_uTSR_Prev, 1); glUniform1i(g_uTSR_Var, 2); glUniform1i(g_uTSR_Flow, 3);
+    glUniform2f(g_uTSR_Size, (float)g_w, (float)g_h);
+    glUniform2f(g_uTSR_FlowSize, (float)FLOW_FW, (float)FLOW_FH);
+    glUniform1f(g_uTSR_Tau, g_tsr_tau);
+    if (g_uTSR_Amax >= 0) glUniform1f(g_uTSR_Amax, g_tsr_amax);
+    if (g_uTSR_Detail >= 0) glUniform1f(g_uTSR_Detail, g_tsr_detail);
+    if (g_uTSR_UseFlow >= 0) glUniform1i(g_uTSR_UseFlow, use_flow);
+    if (g_uTSR_First >= 0) glUniform1i(g_uTSR_First, first ? 1 : 0);
+    if (g_uTSR_HudN >= 0) glUniform1i(g_uTSR_HudN, g_hud_n);
+    if (g_hud_n > 0 && g_uTSR_Hud >= 0) glUniform4fv(g_uTSR_Hud, g_hud_n, g_hud);
+    glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, g_flowTex);
+    glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, g_tsrVar[1 - g_tsr_cur]);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, g_tsrTex[1 - g_tsr_cur]);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, wsrc);
+    glBindVertexArray(g_vao);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindVertexArray(0);
+    glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, 0);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, 0);
+    /* copy tsrTex[cur] -> final output target (0 if window surface is current, else g_fbo) */
+    out_fbo = (g_use_win && g_present != 2) ? 0 : g_fbo;
+    glBindFramebuffer(GL_FRAMEBUFFER, out_fbo);
+    glViewport(0, 0, g_w, g_h);
+    glUseProgram(g_prog2D);
+    glUniform1i(g_uTex2D, 0);
+    glUniform1f(g_uFlip2D, 0.0f);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, g_tsrTex[g_tsr_cur]);
+    glBindVertexArray(g_vao);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindVertexArray(0);
+    glFinish();
+    GLenum et = glGetError();
+    if (et != GL_NO_ERROR) { g_fail_tex++; if (g_fail_tex <= 3) LOGI("tsr pass glError 0x%x (frame %d)", et, idx); }
+    g_tsr_cur = 1 - g_tsr_cur; g_tsr_have_prev = 1;
+    g_tsr_us_sum += now_us() - t_tsr0; g_tsr_calls++;
+  }
+
   /* ---- dump from the output FBO (works in every present mode) ---- */
   if (idx == g_dump_frame && g_dump_path[0]) {
     glBindFramebuffer(GL_FRAMEBUFFER, out_fbo);
@@ -626,7 +959,7 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
   }
 
   /* ---- present ---- */
-  if (direct_win) {
+  if (direct_win || (g_tsr_mode && out_fbo == 0)) {
     /* final pass was rendered straight into the window default FB: just swap */
     clear_egl_err();
     if (!eglSwapBuffers(g_dpy, g_winsurf)) {

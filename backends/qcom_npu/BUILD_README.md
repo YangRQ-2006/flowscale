@@ -960,3 +960,120 @@ $M/cfss_rt --seconds 6 --overlay layer --sr lite --dump-frame 30 --out /data/loc
 $M/cfss_rt --seconds 6 --overlay layer --sr off                                                 # 基线对照
 $M/cfss_rt --seconds 6 --overlay none --sr lite --sr-down 0.5 --sr-sharp 1.5 --dump-frame 30 --out /data/local/tmp/rt
 ```
+
+---
+
+## 第十四轮（r14）：CFTSR 时域超分接进 cfss_rt（NPU `flow_mem` + warp/fuse/detail GPU pass）
+
+### 1. 新增 `--sr-tsr on|off`（**默认 on**）
+每帧在 sr_lite（可选）之后做一次时域融合，输出 RGBA16F 的 TSR 历史 + R16F 方差图（乒乓双缓冲，全分辨率 1220×2656）：
+1. **NPU flow**：把当前帧（g_fbo）`glBlitFramebuffer` 到 256×128 → `glReadPixels` → 转 float RGB；与上一帧拼成 `[1,6,128,256]` NHWC（`flow_in[(y*256+x)*6 + c]=prev, +3=cur`，与 cfss_offline 同布局）写入 `/data/local/tmp/cfss_shm/cfss_rt_flow.bin`，向 qnn_runner socket 发 `flow_mem <shm>`，读回 `ok` 后取输出 128×256×2 float 上传为 `RG16F` flow 纹理。socket 自动发现 `/data/local/tmp/cfss_qnn_state/*/qnn_runner_*.sock`（或 `CFSS_NPU_SOCK` / `--npu-sock`）；连不上/失败时 `useFlow=0`（退化为不 warp，只做 detail 回注，日志 `npu flow init rc=…` 与 `tsr flow_mem failed`）。
+2. **warp + fuse + detail（单 pass，MRT 输出 RGBA16F tsr + R16F var）**：
+   - `d = flow * size/flowSize`（输出像素，|d|≤64），`suv = uv − d/size`，越界 valid=0 → w=0；
+   - `w = aMax / (1+(dm/τ)²) / (1+0.5·var/τ²)`，`dm=|mean(SR−warped)|`；`TSR = mix(SR, warped, w)`；
+   - 防鬼影：TSR clamp 到 SR 3×3（十字 5 tap）邻域 min/max ±0.02；
+   - `detail` 回注：`TSR += k·(SR − box4(SR))`（k=0.5）；`var_cur = 0.85·var_w + 0.15·|SR−warped|²/3`；
+   - HUD 掩码内直接输出 SR 原像素、var=0；首帧/无 flow：输出 `SR + k·detail`。
+   - 参数：`--tsr-tau 0.030`（τ，固定值；离线自适应 τ 需全帧均值，本轮用固定默认）、`--tsr-alpha-max 0.5`、`--tsr-detail 0.5`。
+3. **合成输出**：TSR 结果经 copy pass（g_prog2D）画到最终目标——overlay window 当前时直接画进默认 FB 0（不 blit），离屏时画进 g_fbo；dump/present 流程不变。可与 `--sr lite` 叠加（TSR 输入 = sr_lite 输出 g_coltex2），也可 `--sr off --sr-tsr on`（TSR 输入 = 原始帧 g_coltex）。
+4. **统计**：`stats:`/`summary:` 行新增 `tsr_pass_avg=…ms flow_avg=…ms`（flow 含 socket 往返 + shm + 上传）；`native failures` 不变。
+5. **缓冲**：`--shm-dir` 默认 `/data/local/tmp/cfss_shm`。
+
+### 2. 设备验证
+```sh
+M=/data/adb/modules/cfss_universal/backends/qcom_npu
+# 需先有 qnn_runner 在跑（backend.sh start <pkg> 或 cfss_rt 自动发现 socket）
+$M/cfss_rt --seconds 6 --overlay none --sr lite --dump-frame 60 --out /data/local/tmp/rt_tsr    # 默认 --sr-tsr on
+$M/cfss_rt --seconds 6 --overlay none --sr lite --sr-tsr off --dump-frame 60 --out /data/local/tmp/rt_sr   # 对照
+$M/cfss_rt --seconds 8 --overlay layer --sr lite --stats-every 60 --stats-file /data/local/tmp/rt_stats.txt
+```
+日志关注：`npu flow init rc=0`、`tsr uniforms: …`、`tsr pass ready: tau=0.030 alphaMax=0.50 detail=0.50 flow=256x128 npu=connected`、`summary: … tsr_pass_avg=…ms flow_avg=…ms`、`native failures:`。
+
+### 3. 未做（下一步）
+- P1 换更强 SR 模型（当前 sr_x2 31.43 dB < bicubic 31.85 dB，需 GPU 侧训练/换网络）；
+- 自适应 τ（需读回整帧 |SR−warped| 均值）、每帧 flow 的静止跳过。
+
+## 第十五轮（r15）：修「overlay 层吞触摸」+ 修 SR 图的两个静默错误并重训 sr_x2
+
+### 1. 【必修】`--overlay layer` 让下面应用完全无法触控
+**根因**（设备侧 `dumpsys input` 实证）：`cfss_rt` 用 SurfaceControl 建的 `cfss-rt-overlay`
+层在 z=1073741824（最顶层），但**没有 InputWindowInfo**，注册成
+`inputConfig=NO_INPUT_CHANNEL, touchableRegion=<empty>`，所以触摸事件被这一层吞掉，下面的
+抖音收不到。正常不拦触摸的悬浮窗（omarea.vtools）是
+`NOT_FOCUSABLE | NOT_TOUCHABLE | TRUSTED_OVERLAY`。
+
+**修法**（`build/rt/CfssRt.java`）：`SurfaceControl$Builder` 在 A17 没有
+`setInputConfig` / `setTouchableRegion`，只能在 `Transaction` 上做——
+`buildOverlay()` 里 `setPosition` 之后、`apply()` 之前调用新的
+`setOverlayInputInfo()`：
+
+```java
+InputWindowHandle(InputApplicationHandle(), 0)
+  name            = "cfss-rt-overlay"
+  inputConfig     = NOT_TOUCHABLE(8) | NOT_FOCUSABLE(4)      // android.os.InputConfig
+  touchableRegion = new Region()                             // empty
+  frame           = Rect(0, 0, w, h)
+  displayId       = 0
+txn.setInputWindowInfo(surfaceControl, iwh)                  // 反射
+```
+
+每个字段单独 try/catch，缺字段只打日志不中断；整段失败打
+`overlay inputInfo NOT applied -> touches may still be blocked by the overlay`，
+成功打
+`overlay InputWindowInfo set (NOT_TOUCHABLE|NOT_FOCUSABLE, empty touchableRegion) name=… frame=…x…`。
+`libcfss_rt.so` 本轮**未改动**（native 侧没有变化）。
+
+### 2. 【画质】SR 图里两个静默错误（这才是"开 sr 看不出增强"的一部分原因）
+本次重训 sr_x2 时用 onnxruntime 逐图对齐 torch，发现 `build/onnx/gen_models.py` 生成的
+`sr_x2.onnx` 与训练时的网络**不是同一个函数**：
+
+1. **`Resize` 的 `roi` 是 `np.zeros(0)`**。ONNX 规范要求 roi 是 `2*rank` 长度；空 roi 时
+   onnxruntime 直接忽略 `half_pixel`，退化成 align_corners=True 的采样，于是出厂模型实际
+   用的是"另一个双线性基座"。修成 `roi=[0,0,0,0,1,1,1,1]` 后与
+   `F.interpolate(bilinear, align_corners=False)` 逐像素一致（max diff 1.8e-7）。
+2. **`DepthToSpace` 用了 ONNX 默认 mode=DCR**，而 torch `pixel_shuffle` 等价于 **CRD**，
+   12 个亚像素通道被置换 → 残差的 R/G/B 互相串了。
+
+两个 bug 合计让实测 PSNR 从 32.76 掉到 31.16 dB。现在 `gen_models.py` 已改
+（`roi` 8 元素 + `mode="CRD"`），`models/sr_x2.bin` / `sr_x2_v79.bin` 重新导出
+（271 144 / 226 088 B，比上一版大一点：CRD 需要额外的通道重排）。
+
+### 3. sr_x2 重训（同结构，不加 MAC）
+`sr_x2.npz` 重新训练（89 张 DIV2K valid、patch 112、bs 8、9000 iter、L1、cosine，CPU 约 16 分钟）：
+
+| 权重 / 图 | PSNR（val10） | 边缘能量比 |
+|---|---|---|
+| bicubic 2x 基线 | 32.00 | 0.78 |
+| r14 权重 @ r14 图 | 31.16 | 0.94 |
+| r14 权重 @ r15 图 | 32.28 | 0.78 |
+| **r15 权重 @ r15 图** | **32.76** | 0.74 |
+
+结构仍是 3→24→24→12 + PixelShuffle(2)，8 484 参数、552.1 M MAC/256² tile、
+HTP 约 1.05 ms/tile，**graph 名与 I/O 名（`image` 1×3×256×256 → `out_image` 1×3×512×512）
+完全不变**，`qnn_runner` / `cfss_offline` / `backend.sh` 均无需改动。
+
+### 4. 设备验证
+```sh
+M=/data/adb/modules/cfss_universal/backends/qcom_npu
+rm -f /data/adb/modules/cfss_universal/data/disable     # 模块现在是停用状态，测前先启用
+
+# A) 触控（最关键）
+$M/cfss_rt --seconds 20 --overlay layer --sr off &
+sleep 2
+dumpsys input | grep -i "cfss-rt-overlay" -A3       # 期望 inputConfig=... NOT_TOUCHABLE ...
+# 然后进抖音，滑动/点击应当正常；日志里应有 InputWindowInfo set (...) 那一行
+$M/rt_ctl.sh stop
+
+# B) SR 图是否变好（会用到 models/sr_x2.bin）
+$M/qnn_runner --model $M/models/sr_x2.bin --ones --bench 20      # 时延应仍在 1 ms/tile 量级
+$M/cfss_offline --model $M/models/sr_x2.bin --frames data/seq8 --psnr
+#   期望 psnr_gain_ref_avg 从 +1.5 dB 附近明显抬升，且颜色不再错位
+
+# C) r14 的 CFTSR 一起补测
+$M/cfss_rt --seconds 6 --overlay none --sr lite --dump-frame 60 --out /data/local/tmp/rt_tsr
+```
+
+### 5. 回滚
+- 触控：`--overlay none`（或配置 `CFSS_RT_OVERLAY=none`，设备侧 `data/config.conf` 现在就是 none）。
+- 模型：r14 的 `models/sr_x2*.bin` 与旧 `weights/sr_x2.npz` 都还有原始副本
+  （`sr_research/sr_x2_shipped_r14.npz`，以及 r14 zip 里的 `models/`）。

@@ -37,6 +37,7 @@ import android.view.Surface;
 
 import java.io.FileWriter;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 
@@ -174,33 +175,86 @@ public class CfssRt {
             txn.getClass().getDeclaredMethod("setPosition", sc, float.class, float.class).invoke(txn, sctl, 0f, 0f);
             /* round 9: SF showed bounds {0,0,2656,1220} (transposed) with Transaction.setBufferSize/setGeometry;
              * rely only on Builder.setBufferSize(w,h) + Transaction.setPosition(0,0) now. */
-            /* round 15 (user bug): overlay layer MUST be non-touchable.  Without InputWindowInfo the
-             * layer gets inputConfig=NO_INPUT_CHANNEL only (no NOT_TOUCHABLE) and blocks input to the app
-             * underneath ("抖音无法触控").  Set an InputWindowHandle with
-             * inputConfig = NOT_TOUCHABLE(8) | NOT_FOCUSABLE(4), touchableRegion = empty. */
-            try {
-                Class<?> iwhC = Class.forName("android.view.InputWindowHandle");
-                Class<?> iahC = Class.forName("android.view.InputApplicationHandle");
-                Object iah = iahC.getDeclaredConstructor().newInstance();
-                Object iwh = iwhC.getDeclaredConstructor(iahC, int.class).newInstance(iah, 0);
-                java.lang.reflect.Field fName = iwhC.getDeclaredField("name"); fName.setAccessible(true); fName.set(iwh, name);
-                java.lang.reflect.Field fIc = iwhC.getDeclaredField("inputConfig"); fIc.setAccessible(true); fIc.setInt(iwh, 8 | 4);
-                java.lang.reflect.Field fTr = iwhC.getDeclaredField("touchableRegion"); fTr.setAccessible(true); fTr.set(iwh, new android.graphics.Region());
-                java.lang.reflect.Field fFr = iwhC.getDeclaredField("frame"); fFr.setAccessible(true); fFr.set(iwh, new Rect(0, 0, w, h));
-                java.lang.reflect.Field fDi = iwhC.getDeclaredField("displayId"); fDi.setAccessible(true); fDi.setInt(iwh, 0);
-                java.lang.reflect.Method mIw = txn.getClass().getDeclaredMethod("setInputWindowInfo", sc, iwhC);
-                mIw.setAccessible(true);
-                mIw.invoke(txn, sctl, iwh);
-                log("overlay InputWindowInfo set (NOT_TOUCHABLE|NOT_FOCUSABLE, empty touchableRegion)");
-            } catch (Throwable t) { log("overlay setInputWindowInfo: " + chain(t)); }
+            /* round 15 (user report: overlay blocks all touch). The overlay sits at layer 0x40000000
+             * (top). With no InputWindowInfo it was created with inputConfig=NO_INPUT_CHANNEL and an
+             * empty touchableRegion, which still swallows touches aimed at the app below
+             * (dumpsys input: name=[BBQ] cfss-rt-overlay..., inputConfig=NO_INPUT_CHANNEL).
+             * A normal non-blocking floating window shows NOT_FOCUSABLE|NOT_TOUCHABLE|TRUSTED_OVERLAY.
+             * Builder has no setInputConfig/setTouchableRegion on A17, so go through
+             * Transaction.setInputWindowInfo(SurfaceControl, InputWindowHandle). */
+            if (!setOverlayInputInfo(sc, txn, sctl, name, w, h))
+                log("overlay inputInfo NOT applied -> touches may still be blocked by the overlay");
             txn.getClass().getDeclaredMethod("apply").invoke(txn);
             log("overlay Transaction show/setLayer(0x40000000)/setPosition/apply ok");
         } catch (Throwable t) { log("overlay Transaction: " + chain(t)); }
         return new Object[]{sctl, surf, txn};
     }
 
-    private static void teardownOverlay(Object[] ov) {
-        if (ov == null) return;
+    /* android.os.InputConfig: NO_INPUT_CHANNEL=1, NOT_VISIBLE=2, NOT_FOCUSABLE=4, NOT_TOUCHABLE=8 */
+    private static final int INPUT_NOT_FOCUSABLE = 4;
+    private static final int INPUT_NOT_TOUCHABLE = 8;
+
+    private static boolean setField(Class<?> c, Object obj, String name, Object v) {
+        try {
+            Field f = c.getDeclaredField(name); f.setAccessible(true); f.set(obj, v); return true;
+        } catch (Throwable t) { log("  setInputWindowInfo." + name + ": " + chain(t)); return false; }
+    }
+
+    private static boolean setIntField(Class<?> c, Object obj, String name, int v) {
+        try {
+            Field f = c.getDeclaredField(name); f.setAccessible(true); f.setInt(obj, v); return true;
+        } catch (Throwable t) { log("  setInputWindowInfo." + name + ": " + chain(t)); return false; }
+    }
+
+    /** Make the overlay transparent to input: NOT_TOUCHABLE|NOT_FOCUSABLE + empty touchable region. */
+    private static boolean setOverlayInputInfo(Class<?> sc, Object txn, Object sctl, String name, int w, int h) {
+        try {
+            Class<?> iwhC = Class.forName("android.view.InputWindowHandle");
+            Class<?> iahC = Class.forName("android.view.InputApplicationHandle");
+            Object iah = null;
+            /* A17: InputApplicationHandle has NO no-arg ctor (only (IBinder,String,long)). Try both. */
+            try {
+                Constructor<?> c0 = iahC.getDeclaredConstructor();
+                c0.setAccessible(true);
+                iah = c0.newInstance();
+            } catch (Throwable t0) {
+                try {
+                    Constructor<?> c1 = iahC.getDeclaredConstructor(android.os.IBinder.class, String.class, long.class);
+                    c1.setAccessible(true);
+                    iah = c1.newInstance(null, "cfss-rt-ia", Long.valueOf(2000L));
+                    log("overlay InputWindowInfo: InputApplicationHandle via (IBinder,String,long)");
+                } catch (Throwable t1) {
+                    log("overlay InputWindowInfo: no InputApplicationHandle ctor (" + chain(t0) + " / " + chain(t1)
+                            + ") -> using null application handle");
+                    iah = null;
+                }
+            }
+            Constructor<?> iwhCtor = iwhC.getDeclaredConstructor(iahC, int.class);
+            iwhCtor.setAccessible(true);
+            Object iwh;
+            try { iwh = iwhCtor.newInstance(iah, Integer.valueOf(0)); }
+            catch (Throwable tn) { iwh = iwhCtor.newInstance(null, Integer.valueOf(0)); }
+
+            boolean okName = setField(iwhC, iwh, "name", name);
+            boolean okCfg = setIntField(iwhC, iwh, "inputConfig", INPUT_NOT_TOUCHABLE | INPUT_NOT_FOCUSABLE);
+            setField(iwhC, iwh, "touchableRegion", new android.graphics.Region());
+            setField(iwhC, iwh, "frame", new Rect(0, 0, w, h));
+            setIntField(iwhC, iwh, "displayId", 0);
+            if (!okName || !okCfg) log("overlay InputWindowInfo: name/inputConfig not both applied");
+
+            Method m = txn.getClass().getDeclaredMethod("setInputWindowInfo", sc, iwhC);
+            m.setAccessible(true);
+            m.invoke(txn, sctl, iwh);
+            log("overlay InputWindowInfo set (NOT_TOUCHABLE|NOT_FOCUSABLE, empty touchableRegion)"
+                    + " name=" + name + " frame=" + w + "x" + h);
+            return true;
+        } catch (Throwable t) {
+            log("overlay InputWindowInfo: " + chain(t));
+            return false;
+        }
+    }
+
+    private static void teardownOverlay(Object[] ov) {        if (ov == null) return;
         try {
             Object sc = ov[0];
             Object txn = Class.forName("android.view.SurfaceControl$Transaction").getDeclaredConstructor().newInstance();
