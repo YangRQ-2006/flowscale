@@ -181,6 +181,7 @@ cfss_load_plugin() {
     [ -f "$_pdir/plugin.conf" ] && . "$_pdir/plugin.conf"
     [ -n "$PACKAGE" ] || PACKAGE=$(basename "$_pdir")
     CURRENT_PLUGIN_DIR="$_pdir"
+    cfss_profile_load "$PACKAGE"
 }
 
 cfss_valid_downscale() {
@@ -190,8 +191,46 @@ cfss_valid_downscale() {
     esac
 }
 
+# ---- per-game profile (P4): data/profiles/<pkg>.json -----------------------
+# 无 profile 零开销：只做一次 [ -f ] 判断，不 fork 任何进程。
+# 有 profile 时把其中可用字段写回插件变量（仅当字段非空），并在 context.env 里
+# 追加 CFSS_AA / CFSS_PROFILE。source.engine 仅允许单机 / Unity Mono / 开源引擎，
+# 且必须 risk=high + enabled=false；带 source.engine 的 profile 一律忽略。
+CFSS_AA="off"
+CFSS_PROFILE=""
+cfss_profile_load() {
+    _pkg="$1"
+    CFSS_AA="off"; CFSS_PROFILE=""
+    _pf="$CFSS_MODULE_DIR/data/profiles/$_pkg.json"
+    [ -f "$_pf" ] || return 0
+    _ps="$CFSS_MODULE_DIR/tools/profile.sh"
+    [ -f "$_ps" ] || return 0
+    CFSS_PROFILE="$_pf"
+    _se=$(sh "$_ps" "$_pkg" source.engine 2>/dev/null)
+    if [ -n "$_se" ] && [ "$_se" != "none" ]; then
+        _sr=$(sh "$_ps" "$_pkg" source.risk 2>/dev/null)
+        _sen=$(sh "$_ps" "$_pkg" source.enabled 2>/dev/null)
+        if [ "$_sr" != "high" ] || [ "$_sen" = "true" ] || [ "$_sen" = "1" ]; then
+            cfss_log "profile $_pkg: source.engine=$_se ignored (requires risk=high and enabled=false)"
+        else
+            cfss_log "profile $_pkg: source.engine=$_se present, risky adapters are disabled in this build"
+        fi
+    fi
+    _v=$(sh "$_ps" "$_pkg" aa 2>/dev/null)
+    case "$_v" in off|smaa) CFSS_AA="$_v" ;; esac
+    _v=$(sh "$_ps" "$_pkg" downscale 2>/dev/null)
+    if [ -n "$_v" ] && { [ "$_v" = "disable" ] || cfss_valid_downscale "$_v"; }; then BASELINE_DOWNSCALE="$_v"; fi
+    _v=$(sh "$_ps" "$_pkg" fps 2>/dev/null)
+    case "$_v" in disable) BASELINE_FPS="disable" ;; ''|*[!0-9]*) ;; *) [ "$_v" -ge 24 ] && [ "$_v" -le 144 ] && BASELINE_FPS="$_v" ;; esac
+    _v=$(sh "$_ps" "$_pkg" sr 2>/dev/null)
+    case "$_v" in lite) FEATURE_SUPERRES=1 ;; off) FEATURE_SUPERRES=0 ;; esac
+    _v=$(sh "$_ps" "$_pkg" refresh_rate 2>/dev/null)
+    case "$_v" in auto|auto_hz|AUTO|disable|''|*[!0-9.]*) ;; *) REFRESH_RATE="$_v" ;; esac
+    return 0
+}
+
 cfss_plugin_sig() {
-    echo "$PLUGIN_TYPE|$PLUGIN_ENABLED|$FEATURE_BASELINE|$FEATURE_SUPERRES|$FEATURE_FRAMEGEN|$BASELINE_DOWNSCALE|$BASELINE_FPS|$ADAPTIVE_ENABLED|$FRAME_GEN_MULTIPLIER|$FRAME_GEN_TARGET_FPS|$SUPER_RES_TIER|$TARGET_MODE|$RAY_TRACING_MODE|$VIDEO_FULLSCREEN_ONLY|$VIDEO_KEEP_UI|$ALLOW_ANTICHEAT_INJECTION|$REFRESH_RATE"
+    echo "$PLUGIN_TYPE|$PLUGIN_ENABLED|$FEATURE_BASELINE|$FEATURE_SUPERRES|$FEATURE_FRAMEGEN|$BASELINE_DOWNSCALE|$BASELINE_FPS|$ADAPTIVE_ENABLED|$FRAME_GEN_MULTIPLIER|$FRAME_GEN_TARGET_FPS|$SUPER_RES_TIER|$TARGET_MODE|$RAY_TRACING_MODE|$VIDEO_FULLSCREEN_ONLY|$VIDEO_KEEP_UI|$ALLOW_ANTICHEAT_INJECTION|$REFRESH_RATE|${CFSS_AA:-off}"
 }
 
 cfss_write_context() {
@@ -228,6 +267,8 @@ cfss_write_context() {
         echo "CFSS_CAP_REFRESH=$CAP_REFRESH"
         echo "CFSS_CAP_VDISPLAY=$CAP_VDISPLAY"
         echo "CFSS_CAP_OVERLAY=$CAP_OVERLAY"
+        echo "CFSS_AA=${CFSS_AA:-off}"
+        echo "CFSS_PROFILE=${CFSS_PROFILE:-}"
     } > "$_rt/context.env" 2>/dev/null
 }
 

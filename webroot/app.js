@@ -490,6 +490,42 @@
     }
     html += '</div>';
 
+    /* HUD 遮罩（P4）：异步加载 data/plugins 中的 masks，编辑写回 hud_masks.json */
+    if (p.PLUGIN_TYPE !== 'video') {
+      html += '<div class="section-title">HUD 遮罩</div>';
+      html += '<div class="card" id="hudMasksCard">';
+      html += '<div class="row"><div class="row-main"><div class="row-title">保护区（AA/SR 不处理）</div>' +
+        '<div class="row-sub">归一化坐标 0–1；写回插件目录 hud_masks.json</div></div>' +
+        '<button type="button" class="btn secondary small" data-action="masks-load" data-pkg="' + esc(pkg) + '">加载遮罩</button></div>';
+      var mk = window.__masks && window.__masks.pkg === pkg ? window.__masks : null;
+      if (mk) {
+        if (mk.loading) {
+          html += '<div class="row"><div class="row-main"><div class="row-sub">加载中…</div></div></div>';
+        } else if (mk.error) {
+          html += '<div class="row"><div class="row-main"><div class="row-sub">读取失败：' + esc(mk.error) + '</div></div></div>';
+        } else {
+          (mk.rows || []).forEach(function (r, i) {
+            html += '<div class="row"><div class="row-main">' +
+              '<div class="row-title">' + esc(r.name) + '</div>' +
+              '<div class="row-sub">x1 ' + esc(r.x1) + ' · y1 ' + esc(r.y1) + ' · x2 ' + esc(r.x2) + ' · y2 ' + esc(r.y2) +
+              (r.static === 'true' ? ' · 常驻' : ' · 动态') + (r.enabled === 'true' ? '' : ' · 已停用') + '</div></div>' +
+              '<button type="button" class="btn secondary small" data-action="mask-del" data-pkg="' + esc(pkg) + '" data-name="' + esc(r.name) + '">删除</button></div>';
+          });
+          if (!(mk.rows || []).length) {
+            html += '<div class="row"><div class="row-main"><div class="row-sub">暂无区域；可用下方添加或 tools/cfss_probe.sh 生成</div></div></div>';
+          }
+          html += '<div class="row"><div class="row-main"><div class="row-title">新增区域</div>' +
+            '<div class="row-sub">例如 0.02 / 0.02 / 0.18 / 0.28</div></div></div>' +
+            '<div class="card-pad" style="padding-top:0">' +
+            '<input type="text" id="maskNewName" placeholder="名称（可空）" style="width:100%;margin-bottom:6px">' +
+            '<input type="text" id="maskNewCoords" placeholder="x1,y1,x2,y2" style="width:100%;margin-bottom:6px">' +
+            '<button type="button" class="btn primary small" data-action="mask-add" data-pkg="' + esc(pkg) + '">添加</button>' +
+            '</div>';
+        }
+      }
+      html += '</div>';
+    }
+
     html += renderDetailActions(pkg, p);
     return html;
   }
@@ -829,6 +865,51 @@
       busyRun(function () {
         return api('collect ' + shq(pkg)).then(function (r) {
           showSheet('截图采集', r.out || r.err || '无输出');
+        });
+      });
+    } else if (action === 'masks-load') {
+      var mp = el.getAttribute('data-pkg') || pkg;
+      window.__masks = { pkg: mp, loading: true };
+      renderHero(state); renderContent();
+      api('masks-get ' + shq(mp)).then(function (r) {
+        var rows = [];
+        var lines = (r.out || '').split(/\r?\n/);
+        for (var mi = 0; mi < lines.length; mi++) {
+          var ln = lines[mi];
+          if (ln.indexOf('MASK=') === 0) {
+            var f = ln.slice(5).split('|');
+            if (f.length >= 7) rows.push({ name: f[0], x1: f[1], y1: f[2], x2: f[3], y2: f[4], static: f[5], enabled: f[6] });
+          }
+        }
+        window.__masks = { pkg: mp, rows: rows, error: r.ok ? '' : (r.out || r.err || 'ERR') };
+        renderHero(state); renderContent();
+      });
+    } else if (action === 'mask-add') {
+      var mp2 = el.getAttribute('data-pkg') || pkg;
+      var nm = (document.getElementById('maskNewName') && document.getElementById('maskNewName').value || '').trim().replace(/[^A-Za-z0-9._-]/g, '') || ('mask_' + Date.now());
+      var co = (document.getElementById('maskNewCoords') && document.getElementById('maskNewCoords').value || '').replace(/\s+/g, '');
+      var cc = co.split(',');
+      if (cc.length !== 4) { showSheet('坐标格式', '请输入 x1,y1,x2,y2，例如 0.02,0.02,0.18,0.28'); return; }
+      busyRun(function () {
+        return api('masks-set ' + shq(mp2) + ' ' + shq(cc[0]) + ' ' + shq(cc[1]) + ' ' + shq(cc[2]) + ' ' + shq(cc[3]) + ' ' + shq(nm) + ' true true').then(function (r) {
+          if (!r.ok) { showSheet('添加失败', r.out || r.err || '未知错误'); return; }
+          toast('已添加遮罩 ' + nm);
+          window.__masks = null;
+          openPkg = mp2;
+          reload();
+        });
+      });
+    } else if (action === 'mask-del') {
+      var mp3 = el.getAttribute('data-pkg') || pkg;
+      var nm3 = el.getAttribute('data-name') || '';
+      if (!nm3) return;
+      busyRun(function () {
+        return api('masks-del ' + shq(mp3) + ' ' + shq(nm3)).then(function (r) {
+          if (!r.ok) { showSheet('删除失败', r.out || r.err || '未知错误'); return; }
+          toast('已删除遮罩 ' + nm3);
+          window.__masks = null;
+          openPkg = mp3;
+          reload();
         });
       });
     } else if (action === 'low-power-on' || action === 'low-power-off') {

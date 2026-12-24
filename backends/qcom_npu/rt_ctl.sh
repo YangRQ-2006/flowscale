@@ -13,10 +13,12 @@ case "${1:-}" in
     shift
     if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then echo "already running pid=$(cat $PIDF)"; exit 0; fi
     ARGS="--stats-file $LOG_DIR/cfss_rt_stats.txt"
-    # overlay 模式：layer（默认，SurfaceControl 回显，可能拦触摸——r15 修好后用）/ none（仅离屏，不影响触控）
-    OV="${CFSS_RT_OVERLAY:-layer}"
-    ARGS="$ARGS --overlay $OV"
     case "${CFSS_FEATURE_SUPERRES:-0}" in 1|true|on) ARGS="$ARGS --sr lite";; esac
+    # P1 (r17+): post-process AA from the per-game profile / config (CFSS_AA=off|smaa)
+    case "${CFSS_AA:-off}" in
+      smaa) ARGS="$ARGS --aa smaa";;
+      smaa-high) ARGS="$ARGS --aa smaa --aa-quality high";;
+    esac
     HUD="${CFSS_HUD_MASKS:-}"
     if [ -n "$HUD" ] && [ -f "$HUD" ]; then ARGS="$ARGS --hud-masks $HUD"; fi
     echo "=== $(date) rt_ctl start: $ARGS $*" >> "$LOG"

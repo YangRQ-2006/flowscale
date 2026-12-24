@@ -27,3 +27,10 @@ token.txt
 .DS_Store
 __pycache__/
 *.pyc
+
+# P4: ship sample per-game profiles (data/ itself stays runtime-only)
+!data/
+data/*
+!data/profiles/
+data/profiles/*
+!data/profiles/*.json

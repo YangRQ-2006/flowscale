@@ -190,9 +190,12 @@ public class CfssRt {
         return new Object[]{sctl, surf, txn};
     }
 
-    /* android.os.InputConfig: NO_INPUT_CHANNEL=1, NOT_VISIBLE=2, NOT_FOCUSABLE=4, NOT_TOUCHABLE=8 */
+    /* android.os.InputConfig: NO_INPUT_CHANNEL=1, NOT_VISIBLE=2, NOT_FOCUSABLE=4, NOT_TOUCHABLE=8,
+     * TRUSTED_OVERLAY=16 (device r16: without TRUSTED_OVERLAY the input dispatcher keeps the overlay
+     * as an untrusted window and inputConfig stays NO_INPUT_CHANNEL) */
     private static final int INPUT_NOT_FOCUSABLE = 4;
     private static final int INPUT_NOT_TOUCHABLE = 8;
+    private static final int INPUT_TRUSTED_OVERLAY = 16;
 
     private static boolean setField(Class<?> c, Object obj, String name, Object v) {
         try {
@@ -211,21 +214,24 @@ public class CfssRt {
         try {
             Class<?> iwhC = Class.forName("android.view.InputWindowHandle");
             Class<?> iahC = Class.forName("android.view.InputApplicationHandle");
+            /* round 16 (device r15 log): NoSuchMethodException: InputApplicationHandle.<init> []
+             * -- on A17 InputApplicationHandle has ONLY (IBinder, String, long) (dexdump);
+             * the no-arg ctor does not exist.  Try no-arg first anyway (other builds), then the
+             * 3-arg one with a null token. */
             Object iah = null;
-            /* A17: InputApplicationHandle has NO no-arg ctor (only (IBinder,String,long)). Try both. */
             try {
-                Constructor<?> c0 = iahC.getDeclaredConstructor();
-                c0.setAccessible(true);
-                iah = c0.newInstance();
+                Constructor<?> c = iahC.getDeclaredConstructor();
+                c.setAccessible(true);
+                iah = c.newInstance();
+                log("overlay InputApplicationHandle: no-arg ctor ok");
             } catch (Throwable t0) {
                 try {
-                    Constructor<?> c1 = iahC.getDeclaredConstructor(android.os.IBinder.class, String.class, long.class);
-                    c1.setAccessible(true);
-                    iah = c1.newInstance(null, "cfss-rt-ia", Long.valueOf(2000L));
-                    log("overlay InputWindowInfo: InputApplicationHandle via (IBinder,String,long)");
+                    Constructor<?> c = iahC.getDeclaredConstructor(android.os.IBinder.class, String.class, long.class);
+                    c.setAccessible(true);
+                    iah = c.newInstance(null, "cfss-rt-ia", Long.valueOf(2000L));
+                    log("overlay InputApplicationHandle: (IBinder,String,long) ctor ok");
                 } catch (Throwable t1) {
-                    log("overlay InputWindowInfo: no InputApplicationHandle ctor (" + chain(t0) + " / " + chain(t1)
-                            + ") -> using null application handle");
+                    log("overlay InputApplicationHandle: no ctor worked: " + chain(t0) + " / " + chain(t1));
                     iah = null;
                 }
             }
@@ -233,10 +239,14 @@ public class CfssRt {
             iwhCtor.setAccessible(true);
             Object iwh;
             try { iwh = iwhCtor.newInstance(iah, Integer.valueOf(0)); }
-            catch (Throwable tn) { iwh = iwhCtor.newInstance(null, Integer.valueOf(0)); }
+            catch (Throwable tn) {
+                log("overlay InputWindowHandle(iah,null) failed, retry with null handle: " + chain(tn));
+                iwh = iwhCtor.newInstance(null, Integer.valueOf(0));
+            }
 
             boolean okName = setField(iwhC, iwh, "name", name);
-            boolean okCfg = setIntField(iwhC, iwh, "inputConfig", INPUT_NOT_TOUCHABLE | INPUT_NOT_FOCUSABLE);
+            boolean okCfg = setIntField(iwhC, iwh, "inputConfig",
+                    INPUT_NOT_TOUCHABLE | INPUT_NOT_FOCUSABLE | INPUT_TRUSTED_OVERLAY);
             setField(iwhC, iwh, "touchableRegion", new android.graphics.Region());
             setField(iwhC, iwh, "frame", new Rect(0, 0, w, h));
             setIntField(iwhC, iwh, "displayId", 0);
@@ -245,7 +255,22 @@ public class CfssRt {
             Method m = txn.getClass().getDeclaredMethod("setInputWindowInfo", sc, iwhC);
             m.setAccessible(true);
             m.invoke(txn, sctl, iwh);
-            log("overlay InputWindowInfo set (NOT_TOUCHABLE|NOT_FOCUSABLE, empty touchableRegion)"
+            /* r16b: also mark the layer as a trusted overlay in SF (Transaction.setTrustedOverlay(sc, bool)) */
+            try {
+                Method tm = txn.getClass().getDeclaredMethod("setTrustedOverlay", sc, boolean.class);
+                tm.setAccessible(true);
+                tm.invoke(txn, sctl, Boolean.TRUE);
+                log("overlay setTrustedOverlay(true) ok");
+            } catch (Throwable tt) {
+                log("overlay setTrustedOverlay: " + chain(tt));
+                try {
+                    Method tm2 = txn.getClass().getDeclaredMethod("setTrustedOverlay", sc, int.class);
+                    tm2.setAccessible(true);
+                    Object r = tm2.invoke(txn, sctl, Integer.valueOf(2));
+                    log("overlay setTrustedOverlay(int 2) ok -> " + r);
+                } catch (Throwable tt2) { log("overlay setTrustedOverlay(int): " + chain(tt2)); }
+            }
+            log("overlay InputWindowInfo set (NOT_TOUCHABLE|NOT_FOCUSABLE|TRUSTED_OVERLAY, empty touchableRegion)"
                     + " name=" + name + " frame=" + w + "x" + h);
             return true;
         } catch (Throwable t) {
@@ -407,6 +432,8 @@ public class CfssRt {
     private static native int nativeAttach();
     private static native double nativeGetTsrMs();
     private static native double nativeGetFlowMs();
+    private static native int nativeGetTsrBreakdown(double[] out);   /* r16: [grab, flow_ipc, flow_up, tsr_gpu, copy] ms */
+    private static native int nativeSetTsrMode(int mode);            /* r16: runtime on/off (auto-off guard) */
     private static native int nativeGetFlowStats(int[] out);
     private static native long nativeFrame(Object hardwareBuffer, long ptsNs, int idx);
     private static native int nativeGetFailCounts(int[] out);
@@ -449,7 +476,18 @@ public class CfssRt {
         statsLine(String.format("%s: frames=%d elapsed=%.1fs fps=%.1f draw_avg=%.2fms p50=%.2fms p95=%.2fms p99=%.2fms age_p50=%.2fms age_p95=%.2fms sr_pass_avg=%.2fms sr_calls=%d",
                 tag, n, el, n / el, avg(sLat, n) / 1000.0, pct(sLat, n, 0.5) / 1000.0, pct(sLat, n, 0.95) / 1000.0,
                 pct(sLat, n, 0.99) / 1000.0, pct(sAge, n, 0.5) / 1000.0, pct(sAge, n, 0.95) / 1000.0, srMs, srCalls)
-                + String.format(" tsr_pass_avg=%.2fms flow_avg=%.2fms", tsrMs, flowMs));
+                + String.format(" tsr_pass_avg=%.2fms flow_avg=%.2fms", tsrMs, flowMs)
+                + tsrBreakdown());
+    }
+
+    /* round 16: CFTSR timing split -- grab(blit+readPixels) / flow socket rt / glTexSubImage2D / warp+fuse / copy */
+    private static String tsrBreakdown() {
+        try {
+            double[] tb = new double[5];
+            nativeGetTsrBreakdown(tb);
+            return String.format(" tsr_grab_avg=%.2fms flow_ipc_avg=%.2fms flow_up_avg=%.2fms tsr_gpu_avg=%.2fms copy_avg=%.2fms",
+                    tb[0], tb[1], tb[2], tb[3], tb[4]);
+        } catch (Throwable t) { return ""; }
     }
 
     private static void finishAndExit(int waitMs) {
@@ -478,8 +516,9 @@ public class CfssRt {
         String srArg = "off", srQual = "low", hudJson = null, hudInline = null;
         float srSharp = 1.0f, srLo = 1.35f, srHi = 2.35f, srDown = -1f;
         int swapInterval = 0;  /* round 13: don't block on vsync (was default 1 on window surfaces) */
-        String tsrArg = "on", npuSock = null, shmDir = "/data/local/tmp/cfss_shm";
+        String tsrArg = "off", npuSock = null, shmDir = "/data/local/tmp/cfss_shm";  /* round 16: default off (fps 60 -> 19 with it on) */
         float tsrTau = 0.030f, tsrAmax = 0.5f, tsrDetail = 0.5f;
+        double tsrMinFps = 45.0;   /* round 16: auto-off CFTSR when measured fps < this (0 = never) */
         for (int i = 0; i < args.length; i++) {
             if (args[i].equals("--lib") && i + 1 < args.length) lib = args[++i];
             else if (args[i].equals("--out") && i + 1 < args.length) outDir = args[++i];
@@ -504,6 +543,7 @@ public class CfssRt {
             else if (args[i].equals("--tsr-tau") && i + 1 < args.length) tsrTau = Float.parseFloat(args[++i]);
             else if (args[i].equals("--tsr-alpha-max") && i + 1 < args.length) tsrAmax = Float.parseFloat(args[++i]);
             else if (args[i].equals("--tsr-detail") && i + 1 < args.length) tsrDetail = Float.parseFloat(args[++i]);
+            else if (args[i].equals("--tsr-min-fps") && i + 1 < args.length) tsrMinFps = Double.parseDouble(args[++i]);
             else if (args[i].equals("--sr-sharp") && i + 1 < args.length) srSharp = Float.parseFloat(args[++i]);
             else if (args[i].equals("--sr-ring-lo") && i + 1 < args.length) srLo = Float.parseFloat(args[++i]);
             else if (args[i].equals("--sr-ring-hi") && i + 1 < args.length) srHi = Float.parseFloat(args[++i]);
@@ -556,7 +596,7 @@ public class CfssRt {
         log("target " + w + "x" + h + " dpi=" + dpi + " overlay=" + overlay + " vflip=" + vflip
                 + " import=" + impArg + " present=" + presArg + " sr=" + srArg + "/" + srQual
                 + String.format(" sr_down=%.3f sr_sharp=%.2f swap_interval=%d", srDown, srSharp, swapInterval)
-                + String.format(" tsr=%s tau=%.3f aMax=%.2f detail=%.2f npu_sock=%s", tsrArg, tsrTau, tsrAmax, tsrDetail, npuSock) + " hud=" + hudN[0]
+                + String.format(" tsr=%s tau=%.3f aMax=%.2f detail=%.2f tsr_min_fps=%.0f npu_sock=%s", tsrArg, tsrTau, tsrAmax, tsrDetail, tsrMinFps, npuSock) + " hud=" + hudN[0]
                 + " seconds=" + seconds + " maxFrames=" + maxFrames + " statsFile=" + (sStatsFile == null ? "(none)" : sStatsFile));
 
         sReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
@@ -591,6 +631,8 @@ public class CfssRt {
         final ImageReader fReader = sReader;
         final int fMaxFrames = maxFrames, fStatsEvery = statsEvery;
         final double fSeconds = seconds;
+        final boolean fTsrGuard = (tsrMode != 0) && tsrMinFps > 0;
+        final double fTsrMinFps = tsrMinFps;
         sTStart = SystemClock.uptimeMillis();
         Thread worker = new Thread(new Runnable() {
             public void run() {
@@ -600,6 +642,9 @@ public class CfssRt {
                 log("worker thread: nativeAttach rc=" + ar + " (0=attached now, 1=already had context)");
                 if (ar < 0) { log("worker: no EGL context on worker thread -> cannot render"); return; }
                 long deadline = sTStart + (long) (fSeconds * 1000.0);
+                /* round 16: CFTSR auto-off guard -- if fps stays below fTsrMinFps for 2 s, switch TSR off */
+                boolean tsrLive = fTsrGuard;
+                long gWinMs = SystemClock.uptimeMillis(); int gWinFrames = 0; int gLowStreak = 0;
                 while (SystemClock.uptimeMillis() < deadline) {
                     int done; synchronized (sLock) { done = sNFrames; }
                     if (fMaxFrames > 0 && done >= fMaxFrames) break;
@@ -623,6 +668,22 @@ public class CfssRt {
                         }
                     } catch (Throwable t) { log("frame " + idx + " failed: " + chain(t)); break; }
                     finally { img.close(); }
+                    if (tsrLive) {
+                        long nowMs = SystemClock.uptimeMillis();
+                        int nf; synchronized (sLock) { nf = sNFrames; }
+                        if (nowMs - gWinMs >= 1000) {
+                            double fps = (nf - gWinFrames) * 1000.0 / (nowMs - gWinMs);
+                            gWinMs = nowMs; gWinFrames = nf;
+                            if (fps < fTsrMinFps) gLowStreak++; else gLowStreak = 0;
+                            if (gLowStreak >= 2) {
+                                int old = -1;
+                                try { old = nativeSetTsrMode(0); } catch (Throwable t) { log("nativeSetTsrMode: " + chain(t)); }
+                                tsrLive = false;
+                                log(String.format("tsr auto-off: fps %.1f < %.0f for 2 s -> CFTSR disabled (was mode=%d)", fps, fTsrMinFps, old));
+                                statsLine(String.format("tsr auto-off @frame=%d: fps=%.1f < %.0f", nf, fps, fTsrMinFps));
+                            }
+                        }
+                    }
                     if (fStatsEvery > 0) {
                         int now; synchronized (sLock) { now = sNFrames; }
                         if (now > 0 && now % fStatsEvery == 0 && now == idx + 1) printStats("stats @" + now);

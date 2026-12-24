@@ -88,6 +88,8 @@ emit_plugins() {
         echo "BASELINE_ACTIVE=$_active"
         echo "ACTIVE_BACKENDS=$_bes"
         echo "NOTES=$PLUGIN_NOTES"
+        echo "CFSS_AA=${CFSS_AA:-off}"
+        echo "CFSS_PROFILE=${CFSS_PROFILE:-}"
         echo "PLUGIN_END"
     done
 }
@@ -396,6 +398,153 @@ cmd_toggle_module() {
     esac
 }
 
+# ---- HUD masks (P4 WebUI): plugins/<pkg>/hud_masks.json -------------------------
+# 格式：{"screen":{...},"regions":[{"name","x1","y1","x2","y2","static","enabled"},...]}
+# 写操作把 regions 数组**规范化重写**（每个 region 一行），不依赖 python/jq。
+_masks_file() {
+    _pdir=$(cfss_find_plugin_dir "$1" 2>/dev/null) || fail "plugin not found"
+    echo "$_pdir/hud_masks.json"
+}
+_valid01() { case "$1" in ''|*[!0-9.]*) return 1 ;; esac; awk -v v="$1" 'BEGIN{ exit !(v+0 >= 0 && v+0 <= 1) }'; }
+
+# 读出现有 regions -> 每行 "name|x1|y1|x2|y2|static|enabled"（一行一个 region 的 JSON 对象）
+_masks_rows() {
+    _f="$1"
+    [ -f "$_f" ] || return 0
+    awk '
+      BEGIN { depth=0; acc=""; inreg=0 }
+      function val(acc, key,   v) {
+        v = ""
+        if (match(acc, "\"" key "\"[ ]*:[ ]*\"[^\"]*\"")) { v = substr(acc, RSTART, RLENGTH); sub(/.*"[ ]*:[ ]*"/, "", v); sub(/"$/, "", v) }
+        else if (match(acc, "\"" key "\"[ ]*:[ ]*-?[0-9.]+")) { v = substr(acc, RSTART, RLENGTH); sub(/.*:[ ]*/, "", v) }
+        else if (match(acc, "\"" key "\"[ ]*:[ ]*(true|false)")) { v = substr(acc, RSTART, RLENGTH); sub(/.*:[ ]*/, "", v) }
+        return v
+      }
+      function flush(   nm,x1,y1,x2,y2,st,en) {
+        nm=val(acc,"name"); x1=val(acc,"x1"); y1=val(acc,"y1"); x2=val(acc,"x2"); y2=val(acc,"y2")
+        st=val(acc,"static"); en=val(acc,"enabled")
+        if (st=="") st="true"; if (en=="") en="true"
+        if (nm!="" && x1!="" && y1!="" && x2!="" && y2!="") print nm "|" x1 "|" y1 "|" x2 "|" y2 "|" st "|" en
+        acc=""; depth=0
+      }
+      /"regions"[ ]*:/ { inreg=1; acc=""; depth=0; next }
+      inreg && depth==0 {
+        if (/\{/) {
+          line=$0
+          depth += gsub(/\{/, "{", line); depth -= gsub(/\}/, "}", line)
+          acc=$0
+          if (depth<=0) flush()
+        }
+        next
+      }
+      inreg && depth>0 {
+        line=$0
+        depth += gsub(/\{/, "{", line); depth -= gsub(/\}/, "}", line)
+        acc = acc " " $0
+        if (depth<=0) flush()
+        next
+      }
+    ' "$_f"
+}
+
+# 用 rows 重写 hud_masks.json（把旧文件的 screen 对象压缩成一行保留；没有则默认）
+_masks_rewrite() {
+    _f="$1"; _rows="$2"
+    _scr=$(awk '
+      /"screen"[ ]*:/ {
+        line=$0
+        d=line; d += gsub(/\{/, "{", d); d -= gsub(/\}/, "}", d)
+        acc=line
+        if (d>0) { while ((getline nxt) > 0) { acc = acc " " nxt; dd=nxt; d += gsub(/\{/, "{", dd); d -= gsub(/\}/, "}", dd); if (d<=0) break } }
+        gsub(/[[:space:]]+/, " ", acc)
+        sub(/^ /, "", acc); sub(/ $/, "", acc)
+        print acc; exit
+      }' "$_f" 2>/dev/null | sed 's/^[[:space:]]*//; s/,$//')
+    [ -n "$_scr" ] || _scr='"screen": { "reference": "landscape" }'
+    {
+        echo '{'
+        echo "  $_scr,"
+        echo '  "regions": ['
+        _first=1
+        while IFS='|' read -r _nm _x1 _y1 _x2 _y2 _st _en; do
+            [ -n "$_nm" ] || continue
+            [ "$_first" = "1" ] && _sep="" && _first=0 || _sep=","
+            printf '%s\n    { "name": "%s", "x1": %s, "y1": %s, "x2": %s, "y2": %s, "static": %s, "enabled": %s }' \
+                "$_sep" "$_nm" "$_x1" "$_y1" "$_x2" "$_y2" "$_st" "$_en"
+        done < "$_rows"
+        echo
+        echo '  ]'
+        echo '}'
+    } > "$_f.tmp" && mv "$_f.tmp" "$_f" || fail "write failed"
+}
+
+cmd_masks_get() {
+    _pkg="$1"
+    case "$_pkg" in ''|*[!A-Za-z0-9._]*|.*) fail "invalid package" ;; esac
+    _f=$(_masks_file "$_pkg" 2>/dev/null) || true
+    if [ -z "$_f" ] || [ ! -f "$_f" ]; then echo "MASKS_EMPTY=1"; return 0; fi
+    echo "MASKS_FILE=$_f"
+    echo "MASK_COUNT=$(_masks_rows "$_f" | wc -l | tr -d ' ')"
+    _masks_rows "$_f" | awk -F'|' '{printf "MASK=%s|%s|%s|%s|%s|%s|%s\n", $1,$2,$3,$4,$5,$6,$7}'
+    echo "MASKS_JSON_BEGIN"
+    cat "$_f"
+    echo "MASKS_JSON_END"
+}
+
+# masks-set <pkg> <x1> <y1> <x2> <y2> [name] [static=true|false] [enabled=true|false]
+cmd_masks_set() {
+    _pkg="$1"; _x1="$2"; _y1="$3"; _x2="$4"; _y2="$5"; _name="${6:-}"; _static="${7:-true}"; _enabled="${8:-true}"
+    case "$_pkg" in ''|*[!A-Za-z0-9._]*|.*) fail "invalid package" ;; esac
+    _valid01 "$_x1" && _valid01 "$_y1" && _valid01 "$_x2" && _valid01 "$_y2" || fail "coords must be 0..1"
+    [ -n "$_name" ] || _name="mask_$(date +%s)"
+    case "$_name" in *[!A-Za-z0-9._-]*) fail "invalid name" ;; esac
+    case "$_static" in true|false) ;; *) fail "static must be true|false" ;; esac
+    case "$_enabled" in true|false) ;; *) fail "enabled must be true|false" ;; esac
+    _f=$(_masks_file "$_pkg" 2>/dev/null) || true
+    [ -n "$_f" ] || fail "plugin not found"
+    _nx1=$(awk -v a="$_x1" -v b="$_x2" 'BEGIN{print (a+0<b+0)?a:b}')
+    _nx2=$(awk -v a="$_x1" -v b="$_x2" 'BEGIN{print (a+0<b+0)?b:a}')
+    _ny1=$(awk -v a="$_y1" -v b="$_y2" 'BEGIN{print (a+0<b+0)?a:b}')
+    _ny2=$(awk -v a="$_y1" -v b="$_y2" 'BEGIN{print (a+0<b+0)?b:a}')
+    _rows="$CFSS_DATA/.masks_rows.$$"
+    _masks_rows "$_f" > "$_rows"
+    # 删除同名项再追加（update = remove+append）
+    if awk -F'|' -v nm="$_name" '$1!="" && $1!=nm {print}' "$_rows" > "$_rows.n"; then :; fi
+    printf '%s|%s|%s|%s|%s|%s|%s\n' "$_name" "$_nx1" "$_ny1" "$_nx2" "$_ny2" "$_static" "$_enabled" >> "$_rows.n"
+    mv "$_rows.n" "$_rows"
+    _masks_rewrite "$_f" "$_rows"
+    rm -f "$_rows"
+    # 校验：hudmasks_rt.sh 能解析
+    sh "$CFSS_MODULE_DIR/tools/hudmasks_rt.sh" "$_f" /dev/null >/dev/null 2>&1 || echo "WARN=masks converter check failed"
+    echo "OK=set $_name ($_nx1,$_ny1)-($_nx2,$_ny2) static=$_static enabled=$_enabled"
+}
+
+cmd_masks_del() {
+    _pkg="$1"; _name="$2"
+    case "$_pkg" in ''|*[!A-Za-z0-9._]*|.*) fail "invalid package" ;; esac
+    case "$_name" in ''|*[!A-Za-z0-9._-]*) fail "invalid name" ;; esac
+    _f=$(_masks_file "$_pkg" 2>/dev/null) || true
+    [ -n "$_f" ] && [ -f "$_f" ] || fail "masks file missing"
+    _rows="$CFSS_DATA/.masks_rows.$$"
+    _masks_rows "$_f" > "$_rows"
+    _before=$(wc -l < "$_rows" | tr -d ' ')
+    awk -F'|' -v nm="$_name" '$1!=nm {print}' "$_rows" > "$_rows.n" && mv "$_rows.n" "$_rows"
+    _after=$(wc -l < "$_rows" | tr -d ' ')
+    [ "$_before" = "$_after" ] && { rm -f "$_rows"; fail "mask not found: $_name"; }
+    _masks_rewrite "$_f" "$_rows"
+    rm -f "$_rows"
+    echo "OK=deleted $_name"
+}
+
+cmd_masks_list() {
+    _pkg="$1"
+    case "$_pkg" in ''|*[!A-Za-z0-9._]*|.*) fail "invalid package" ;; esac
+    _f=$(_masks_file "$_pkg" 2>/dev/null) || true
+    if [ -z "$_f" ] || [ ! -f "$_f" ]; then echo "MASKS_EMPTY=1"; return 0; fi
+    echo "MASKS_FILE=$_f"
+    _masks_rows "$_f" | awk -F'|' '{print "MASK=" $1}'
+}
+
 cmd_set_plugin() {
     _pkg="$1"
     _k="$2"
@@ -591,5 +740,9 @@ case "$1" in
     videobox-revert) cmd_videobox_revert ;;
     reboot-system) cmd_reboot_system ;;
     restart-service) cmd_restart_service ;;
+    masks-get) cmd_masks_get "$2" ;;
+    masks-set) cmd_masks_set "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" ;;
+    masks-del) cmd_masks_del "$2" "$3" ;;
+    masks-list) cmd_masks_list "$2" ;;
     *) fail "unknown command" ;;
 esac

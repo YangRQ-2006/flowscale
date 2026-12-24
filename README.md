@@ -449,3 +449,32 @@ WebUI 游戏详情页可开关“温控自适应”并查看当前档位；状�
 - **`cfss_offline` 多帧 CFTSR-lite**：设备上 `ch==1` 分支调用 3 通道 `sample_bilinear()` 越界导致 SIGSEGV，已定位并修复（新增 `sample_bilinear1()`），修复源码在 `backends/qcom_npu/pipeline/cfss_offline.c` 与 `for_cloud/cfss_offline_fixed.c`，待云端重编
 - 后端热切换修复：配置变化重新应用时先停旧 `qnn_runner`，避免重复守护进程
 - WebUI 状态页显示当前后端 HTP 档（如 `HTP 档 balanced`）
+
+---
+
+## 方向与边界（r16 / 方向纠正后）
+
+主线目标：**把 overlay 基线修稳 60fps → 加后处理 SMAA（原神移动端无 AA，ROI 最高）→ 逐游戏 profile + 自适配工具链**。所有验收都带 fps 与电量/电流数据。
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| P0 | r16 验证：`--sr off` ≥55fps；`--sr lite low` sr_pass ≤3ms；触控修复 | 离屏 `--sr off` 60.1fps、`sr_pass` 2.6–2.9ms ✓；触控需 r17 重编（补 `TRUSTED_OVERLAY=16` + `Transaction.setTrustedOverlay`） |
+| P1 | SMAA 1x 后处理（`--aa off|smaa`，默认 off，≤1.5ms） | 指令见 `for_cloud/README_第十七轮指令_SMAA与触控TRUSTED_OVERLAY.md`，等 r17 产物 |
+| P2 | 降内部渲染精度（0.80）+ lite 的 fps / 功耗闭环 | 待 SMAA 后做 |
+| P3 | 域内微调 SR（只换权重，不改结构） | 待做（同结构 24/24 bilinear base，DIV2K val10 ≥32.7 回归） |
+| P4 | profile 加载器 + `cfss_probe` + `cfss_tune` + WebUI masks 读写 | ✓ 已落地（`docs/P4_PROFILE_TOOLCHAIN.md`），3 个样例 profile 在 `data/profiles/` |
+
+**明确不做（hard NO）**
+
+| 不做 | 原因 |
+|---|---|
+| 加宽/加深 SR 网络、训 EDSR/transformer | 已证伪（+0.02 dB），MAC 预算不够 |
+| GAN / 扩散 / 感知损失 | 本机无 GPU；编造纹理 = 闪烁、破坏 UI |
+| 更大的 flow 网络 | 游戏负载下 flow 已 24ms；不解决 60fps |
+| 拆包找运动矢量/深度、进程内注入 | 运行时缓冲不在 apk；网游反作弊 |
+| 假光追 / SSAO / 单目深度 | 无准确 depth；halo + 假暗边 |
+| 默认开 TSR | 实测 19.5–23fps；五段合计需 ≤5ms 才讨论（现约 36ms） |
+| 承诺“接近 PC 画质” | 只能收回 AA / 清晰度 / 帧率三项，光影不可为 |
+
+> TSR（时域超分）保留为实验档，默认 off，`--tsr-min-fps 45` 低于自动关。五段计时（r16，负载下）：
+> `tsr_grab 1.21 / flow_ipc 26.69 / flow_up 2.57 / tsr_gpu 4.02 / copy 1.88 ms` —— 瓶颈是 NPU flow 推理。
