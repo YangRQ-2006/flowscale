@@ -264,6 +264,140 @@ static const char* FRAG_TSR =
   "  oVar = clamp(varCur, 0.0, 1.0);\n"
   "}\n";
 
+/* ---- round 17: SMAA-style post AA (LUT-free).
+ * edge-aware directional blend; 2-pass variant = edge matte + 9-tap tangential blend.
+ * HUD mask regions are never touched (uHud/uHudCount same convention as sr/tsr). */
+static const char* FRAG_AA_LOW =
+  "#version 300 es\n"
+  "precision highp float;\n"
+  "uniform sampler2D uAASrc;\n"
+  "uniform vec2  uAATexel;\n"
+  "uniform float uAAEdge;\n"
+  "uniform vec4  uHud[16];\n"
+  "uniform int   uHudCount;\n"
+  "in  vec2 vUv;\n"
+  "out vec4 oColor;\n"
+  "float luma3(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+  "void main() {\n"
+  "  vec3 c = texture(uAASrc, vUv).rgb;\n"
+  "  if (uHudCount > 0) {\n"
+  "    vec2 huv = vec2(vUv.x, 1.0 - vUv.y);\n"
+  "    for (int i = 0; i < 16; i++) {\n"
+  "      if (i >= uHudCount) break;\n"
+  "      vec4 r = uHud[i];\n"
+  "      if (huv.x >= r.x && huv.x <= r.z && huv.y >= r.y && huv.y <= r.w) { oColor = vec4(c, 1.0); return; }\n"
+  "    }\n"
+  "  }\n"
+  "  vec2 t = uAATexel;\n"
+  "  vec3 n = texture(uAASrc, vUv + vec2(0.0, -t.y)).rgb;\n"
+  "  vec3 s = texture(uAASrc, vUv + vec2(0.0,  t.y)).rgb;\n"
+  "  vec3 w = texture(uAASrc, vUv + vec2(-t.x, 0.0)).rgb;\n"
+  "  vec3 e = texture(uAASrc, vUv + vec2( t.x, 0.0)).rgb;\n"
+  "  float lc = luma3(c);\n"
+  "  float lmin = min(lc, min(min(luma3(n), luma3(s)), min(luma3(w), luma3(e))));\n"
+  "  float lmax = max(lc, max(max(luma3(n), luma3(s)), max(luma3(w), luma3(e))));\n"
+  "  float rng = lmax - lmin;\n"
+  "  if (rng < uAAEdge) { oColor = vec4(c, 1.0); return; }\n"
+  "  vec2 g = vec2(luma3(e) - luma3(w), luma3(s) - luma3(n));\n"
+  "  float gl = length(g);\n"
+  "  if (gl < 1e-5) { oColor = vec4(c, 1.0); return; }\n"
+  "  vec2 dir = vec2(-g.y, g.x) / gl;\n"
+  "  vec2 o1 = dir * t;\n"
+  "  vec3 acc = c * 2.0;\n"
+  "  acc += texture(uAASrc, vUv + o1).rgb;\n"
+  "  acc += texture(uAASrc, vUv - o1).rgb;\n"
+  "  acc += texture(uAASrc, vUv + o1 * 2.0).rgb * 0.5;\n"
+  "  acc += texture(uAASrc, vUv - o1 * 2.0).rgb * 0.5;\n"
+  "  acc /= 5.0;\n"
+  "  vec3 mn = min(c, min(min(n, s), min(w, e)));\n"
+  "  vec3 mx = max(c, max(max(n, s), max(w, e)));\n"
+  "  acc = clamp(acc, mn, mx);\n"
+  "  float wgt = smoothstep(uAAEdge, uAAEdge * 3.0, rng) * 0.80;\n"
+  "  oColor = vec4(mix(c, acc, wgt), 1.0);\n"
+  "}\n";
+
+static const char* FRAG_AA_EDGE =
+  "#version 300 es\n"
+  "precision highp float;\n"
+  "uniform sampler2D uAASrc;\n"
+  "uniform vec2  uAATexel;\n"
+  "uniform float uAAEdge;\n"
+  "uniform vec4  uHud[16];\n"
+  "uniform int   uHudCount;\n"
+  "in  vec2 vUv;\n"
+  "out vec4 oColor;\n"
+  "float luma3(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+  "void main() {\n"
+  "  float lc = luma3(texture(uAASrc, vUv).rgb);\n"
+  "  float ln = luma3(texture(uAASrc, vUv + vec2(0.0, -uAATexel.y)).rgb);\n"
+  "  float ls = luma3(texture(uAASrc, vUv + vec2(0.0,  uAATexel.y)).rgb);\n"
+  "  float lw = luma3(texture(uAASrc, vUv + vec2(-uAATexel.x, 0.0)).rgb);\n"
+  "  float le = luma3(texture(uAASrc, vUv + vec2( uAATexel.x, 0.0)).rgb);\n"
+  "  float eH = smoothstep(uAAEdge, 2.0 * uAAEdge, abs(ln - ls));\n"
+  "  float eV = smoothstep(uAAEdge, 2.0 * uAAEdge, abs(lw - le));\n"
+  "  vec2 huv = vec2(vUv.x, 1.0 - vUv.y);\n"
+  "  for (int i = 0; i < 16; i++) {\n"
+  "    if (i >= uHudCount) break;\n"
+  "    vec4 r = uHud[i];\n"
+  "    if (huv.x >= r.x && huv.x <= r.z && huv.y >= r.y && huv.y <= r.w) { eH = 0.0; eV = 0.0; }\n"
+  "  }\n"
+  "  oColor = vec4(eH, eV, lc, 1.0);\n"
+  "}\n";
+
+static const char* FRAG_AA_BLEND =
+  "#version 300 es\n"
+  "precision highp float;\n"
+  "uniform sampler2D uAASrc;\n"
+  "uniform sampler2D uAAEdgeTex;\n"
+  "uniform vec2  uAATexel;\n"
+  "uniform float uAAEdge;\n"
+  "uniform vec4  uHud[16];\n"
+  "uniform int   uHudCount;\n"
+  "in  vec2 vUv;\n"
+  "out vec4 oColor;\n"
+  "float luma3(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+  "void main() {\n"
+  "  vec3 c = texture(uAASrc, vUv).rgb;\n"
+  "  vec2 huv = vec2(vUv.x, 1.0 - vUv.y);\n"
+  "  for (int i = 0; i < 16; i++) {\n"
+  "    if (i >= uHudCount) break;\n"
+  "    vec4 r = uHud[i];\n"
+  "    if (huv.x >= r.x && huv.x <= r.z && huv.y >= r.y && huv.y <= r.w) { oColor = vec4(c, 1.0); return; }\n"
+  "  }\n"
+  "  vec4 em = texture(uAAEdgeTex, vUv);\n"
+  "  float strength = clamp(max(em.r, em.g), 0.0, 1.0);\n"
+  "  if (strength < 0.02) { oColor = vec4(c, 1.0); return; }\n"
+  "  vec2 t = uAATexel;\n"
+  "  float lw = luma3(texture(uAASrc, vUv + vec2(-t.x, 0.0)).rgb);\n"
+  "  float le = luma3(texture(uAASrc, vUv + vec2( t.x, 0.0)).rgb);\n"
+  "  float ln = luma3(texture(uAASrc, vUv + vec2(0.0, -t.y)).rgb);\n"
+  "  float ls = luma3(texture(uAASrc, vUv + vec2(0.0,  t.y)).rgb);\n"
+  "  vec2 g = vec2(le - lw, ls - ln);\n"
+  "  float gl = length(g);\n"
+  "  if (gl < 1e-5) { oColor = vec4(c, 1.0); return; }\n"
+  "  vec2 dir = vec2(-g.y, g.x) / gl;\n"
+  "  float reach = 0.75 + 1.75 * strength;\n"
+  "  vec3 acc = c;\n"
+  "  float wsum = 1.0;\n"
+  "  for (int i = 1; i <= 4; i++) {\n"
+  "    float off = float(i) * 0.5 * reach;\n"
+  "    vec3 p = texture(uAASrc, vUv + dir * t * off).rgb;\n"
+  "    vec3 q = texture(uAASrc, vUv - dir * t * off).rgb;\n"
+  "    float wi = 1.0 / float(i);\n"
+  "    acc += (p + q) * wi; wsum += 2.0 * wi;\n"
+  "  }\n"
+  "  acc /= wsum;\n"
+  "  vec3 mn = c, mx = c;\n"
+  "  for (int j = -1; j <= 1; j++) {\n"
+  "    for (int k = -1; k <= 1; k++) {\n"
+  "      vec3 s2 = texture(uAASrc, vUv + vec2(float(k), float(j)) * t).rgb;\n"
+  "      mn = min(mn, s2); mx = max(mx, s2);\n"
+  "    }\n"
+  "  }\n"
+  "  acc = clamp(acc, mn, mx);\n"
+  "  oColor = vec4(mix(c, acc, strength * 0.85), 1.0);\n"
+  "}\n";
+
 static int g_tsr_mode = 0;
 static float g_tsr_tau = 0.030f, g_tsr_amax = 0.5f, g_tsr_detail = 0.5f;
 static GLuint g_progTSR = 0, g_tsrTex[2] = {0,0}, g_tsrVar[2] = {0,0}, g_tsrFbo[2] = {0,0};
@@ -272,6 +406,12 @@ static GLint g_uTSR_SR=-1, g_uTSR_Prev=-1, g_uTSR_Var=-1, g_uTSR_Flow=-1, g_uTSR
 static GLint g_uTSR_Tau=-1, g_uTSR_Amax=-1, g_uTSR_Detail=-1, g_uTSR_UseFlow=-1, g_uTSR_First=-1, g_uTSR_Hud=-1, g_uTSR_HudN=-1;
 static double g_tsr_us_sum = 0.0; static int g_tsr_calls = 0;
 static double g_flow_us_sum = 0.0; static int g_flow_calls = 0; static int g_flow_fail = 0;
+/* round 16: TSR timing breakdown (per-pass averages; see nativeGetTsrBreakdown) */
+static double g_grab_us_sum = 0.0; static int g_grab_calls = 0;
+static double g_flowipc_us_sum = 0.0; static int g_flowipc_calls = 0;
+static double g_flowup_us_sum = 0.0; static int g_flowup_calls = 0;
+static double g_tsrgpu_us_sum = 0.0; static int g_tsrgpu_calls = 0;
+static double g_copy_us_sum = 0.0; static int g_copy_calls = 0;
 
 #define FLOW_FW 256
 #define FLOW_FH 128
@@ -312,6 +452,16 @@ static int g_fail_hb = 0, g_fail_cb = 0, g_fail_img = 0, g_fail_tex = 0, g_fail_
 static int g_swap_switched = 0, g_import_switched = 0;
 static int g_fail_hb_or_ctx_check = 0;
 static double g_sr_us_sum = 0.0; static int g_sr_calls = 0;
+/* round 17: SMAA 1x post AA (0 off, 1 = low 1-pass, 2 = high 2-pass) */
+static int g_aa_mode = 0;
+static float g_aa_edge = 0.10f;
+static GLuint g_progAALow = 0, g_progAAEdge = 0, g_progAABlend = 0;
+static GLuint g_aaTexA = 0, g_aaFboA = 0, g_aaTexE = 0, g_aaFboE = 0;
+static GLint g_uAA_Src = -1, g_uAA_Texel = -1, g_uAA_Edge = -1, g_uAA_Hud = -1, g_uAA_HudN = -1;
+static GLint g_uAE_Src = -1, g_uAE_Texel = -1, g_uAE_Edge = -1, g_uAE_Hud = -1, g_uAE_HudN = -1;
+static GLint g_uAB_Src = -1, g_uAB_EdgeTex = -1, g_uAB_Texel = -1, g_uAB_Edge = -1, g_uAB_Hud = -1, g_uAB_HudN = -1;
+static double g_aa_us_sum = 0.0; static int g_aa_calls = 0;
+
 
 static GLuint compile(GLenum type, const char* src) {
   GLuint sh = glCreateShader(type);
@@ -525,6 +675,74 @@ static int init_gl(void) {
     LOGI("tsr pass ready: tau=%.3f alphaMax=%.2f detail=%.2f flow=%dx%d npu=%s", g_tsr_tau, g_tsr_amax, g_tsr_detail,
          FLOW_FW, FLOW_FH, g_npu_fd >= 0 ? "connected" : "OFF (zero flow)");
   }
+
+  if (g_aa_mode) {
+    GLint d1 = -1, d2 = -1;
+    if (g_aa_mode == 1) {
+      g_progAALow = link_prog(FRAG_AA_LOW, &d1, &d2);
+      if (!g_progAALow) { LOGI("aa: low program failed"); return -5; }
+      g_uAA_Src   = glGetUniformLocation(g_progAALow, "uAASrc");
+      g_uAA_Texel = glGetUniformLocation(g_progAALow, "uAATexel");
+      g_uAA_Edge  = glGetUniformLocation(g_progAALow, "uAAEdge");
+      g_uAA_Hud   = glGetUniformLocation(g_progAALow, "uHud[0]");
+      if (g_uAA_Hud < 0) g_uAA_Hud = glGetUniformLocation(g_progAALow, "uHud");
+      g_uAA_HudN  = glGetUniformLocation(g_progAALow, "uHudCount");
+      LOGI("aa low uniforms: uAASrc=%d uAATexel=%d uAAEdge=%d uHud=%d uHudCount=%d",
+           g_uAA_Src, g_uAA_Texel, g_uAA_Edge, g_uAA_Hud, g_uAA_HudN);
+      if (g_uAA_Src < 0 || g_uAA_Texel < 0 || g_uAA_Edge < 0) { LOGI("aa low: MISSING uniform"); return -5; }
+    } else {
+      g_progAAEdge = link_prog(FRAG_AA_EDGE, &d1, &d2);
+      if (!g_progAAEdge) { LOGI("aa: edge program failed"); return -5; }
+      g_uAE_Src   = glGetUniformLocation(g_progAAEdge, "uAASrc");
+      g_uAE_Texel = glGetUniformLocation(g_progAAEdge, "uAATexel");
+      g_uAE_Edge  = glGetUniformLocation(g_progAAEdge, "uAAEdge");
+      g_uAE_Hud   = glGetUniformLocation(g_progAAEdge, "uHud[0]");
+      if (g_uAE_Hud < 0) g_uAE_Hud = glGetUniformLocation(g_progAAEdge, "uHud");
+      g_uAE_HudN  = glGetUniformLocation(g_progAAEdge, "uHudCount");
+      g_progAABlend = link_prog(FRAG_AA_BLEND, &d1, &d2);
+      if (!g_progAABlend) { LOGI("aa: blend program failed"); return -5; }
+      g_uAB_Src     = glGetUniformLocation(g_progAABlend, "uAASrc");
+      g_uAB_EdgeTex = glGetUniformLocation(g_progAABlend, "uAAEdgeTex");
+      g_uAB_Texel   = glGetUniformLocation(g_progAABlend, "uAATexel");
+      g_uAB_Edge    = glGetUniformLocation(g_progAABlend, "uAAEdge");
+      g_uAB_Hud     = glGetUniformLocation(g_progAABlend, "uHud[0]");
+      if (g_uAB_Hud < 0) g_uAB_Hud = glGetUniformLocation(g_progAABlend, "uHud");
+      g_uAB_HudN    = glGetUniformLocation(g_progAABlend, "uHudCount");
+      LOGI("aa high uniforms: edge[uAASrc=%d uAATexel=%d uAAEdge=%d uHud=%d uHudN=%d] blend[uAASrc=%d uAAEdgeTex=%d uAATexel=%d uAAEdge=%d uHud=%d uHudN=%d]",
+           g_uAE_Src, g_uAE_Texel, g_uAE_Edge, g_uAE_Hud, g_uAE_HudN,
+           g_uAB_Src, g_uAB_EdgeTex, g_uAB_Texel, g_uAB_Edge, g_uAB_Hud, g_uAB_HudN);
+      if (g_uAE_Src < 0 || g_uAE_Texel < 0 || g_uAE_Edge < 0 ||
+          g_uAB_Src < 0 || g_uAB_EdgeTex < 0 || g_uAB_Texel < 0) { LOGI("aa high: MISSING uniform"); return -5; }
+    }
+    glGenTextures(1, &g_aaTexA);
+    glBindTexture(GL_TEXTURE_2D, g_aaTexA);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_w, g_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glGenFramebuffers(1, &g_aaFboA);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_aaFboA);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_aaTexA, 0);
+    st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (st != GL_FRAMEBUFFER_COMPLETE) { LOGI("aa A FBO incomplete 0x%x", st); glBindFramebuffer(GL_FRAMEBUFFER, 0); return -5; }
+    if (g_aa_mode == 2) {
+      glGenTextures(1, &g_aaTexE);
+      glBindTexture(GL_TEXTURE_2D, g_aaTexE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_w, g_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+      glGenFramebuffers(1, &g_aaFboE);
+      glBindFramebuffer(GL_FRAMEBUFFER, g_aaFboE);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_aaTexE, 0);
+      st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+      if (st != GL_FRAMEBUFFER_COMPLETE) { LOGI("aa E FBO incomplete 0x%x", st); glBindFramebuffer(GL_FRAMEBUFFER, 0); return -5; }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    LOGI("aa pass ready: mode=%s edge=%.2f res=%dx%d", g_aa_mode == 2 ? "smaa/high" : "smaa/low", g_aa_edge, g_w, g_h);
+  }
   return 0;
 }
 
@@ -567,9 +785,10 @@ JNIEXPORT jint JNICALL Java_CfssRt_nativeInit(JNIEnv* env, jclass clazz, jobject
                                               jint srMode, jint srQuality, jfloat srSharp, jfloat srLo, jfloat srHi,
                                               jfloat srDown, jint swapInterval,
                                               jint tsrMode, jfloat tsrTau, jfloat tsrAmax, jfloat tsrDetail,
-                                              jfloatArray hudRects, jint hudN) {
+                                              jfloatArray hudRects, jint hudN, jint aaMode, jfloat aaEdge) {
   (void)clazz; (void)mode;
   g_w = w; g_h = h; g_flip = flip; g_dump_frame = dumpFrame;
+  g_aa_mode = aaMode; g_aa_edge = (aaEdge > 0.001f) ? aaEdge : 0.10f;
   g_import = importMode; g_present = presentMode;
   g_sr_mode = srMode; g_sr_quality = srQuality; g_sr_sharp = srSharp; g_sr_lo = srLo; g_sr_hi = srHi;
   g_sr_down = (srDown < 0.25f) ? 0.25f : (srDown > 1.0f ? 1.0f : srDown);
@@ -771,10 +990,15 @@ static int tsr_run_flow(void) {
     }
     char line[600]; char resp[256]; resp[0] = 0;
     int ln = snprintf(line, sizeof(line), "flow_mem %s\n", g_flow_shm_path);
+    double t_ipc0 = now_us();                 /* round 16: socket round-trip only */
     if (send(g_npu_fd, line, (size_t)ln, 0) == ln && npu_recv_line(g_npu_fd, resp, sizeof(resp)) == 0 && strncmp(resp, "ok", 2) == 0) {
+      double t_ipc1 = now_us();
+      g_flowipc_us_sum += (t_ipc1 - t_ipc0); g_flowipc_calls++;
       memcpy(g_flow_data, out, (size_t)n * 2u * sizeof(float));
+      double t_up0 = now_us();                /* round 16: glTexSubImage2D upload only */
       glBindTexture(GL_TEXTURE_2D, g_flowTex);
       glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, FLOW_FW, FLOW_FH, GL_RG, GL_FLOAT, g_flow_data);
+      g_flowup_us_sum += now_us() - t_up0; g_flowup_calls++;
       ok = 1;
       g_flow_us_sum += now_us() - t0; g_flow_calls++;
     } else {
@@ -793,6 +1017,28 @@ JNIEXPORT jdouble JNICALL Java_CfssRt_nativeGetTsrMs(JNIEnv* env, jclass clazz) 
 JNIEXPORT jdouble JNICALL Java_CfssRt_nativeGetFlowMs(JNIEnv* env, jclass clazz) {
   (void)env; (void)clazz;
   return g_flow_calls > 0 ? (g_flow_us_sum / (double)g_flow_calls) / 1000.0 : 0.0;
+}
+/* round 16: [0]=grab_ms [1]=flow_ipc_ms [2]=flow_up_ms [3]=tsr_gpu_ms [4]=copy_ms ; returns tsr calls */
+JNIEXPORT jint JNICALL Java_CfssRt_nativeGetTsrBreakdown(JNIEnv* env, jclass clazz, jdoubleArray out) {
+  (void)clazz;
+  if (!out) return 0;
+  jdouble v[5];
+  v[0] = g_grab_calls    > 0 ? (g_grab_us_sum    / (double)g_grab_calls)    / 1000.0 : 0.0;
+  v[1] = g_flowipc_calls > 0 ? (g_flowipc_us_sum / (double)g_flowipc_calls) / 1000.0 : 0.0;
+  v[2] = g_flowup_calls  > 0 ? (g_flowup_us_sum  / (double)g_flowup_calls)  / 1000.0 : 0.0;
+  v[3] = g_tsrgpu_calls  > 0 ? (g_tsrgpu_us_sum  / (double)g_tsrgpu_calls)  / 1000.0 : 0.0;
+  v[4] = g_copy_calls    > 0 ? (g_copy_us_sum    / (double)g_copy_calls)    / 1000.0 : 0.0;
+  (*env)->SetDoubleArrayRegion(env, out, 0, 5, v);
+  return g_tsr_calls;
+}
+
+/* round 16: runtime enable/disable of the CFTSR pass (auto-off guard below 45 fps) */
+JNIEXPORT jint JNICALL Java_CfssRt_nativeSetTsrMode(JNIEnv* env, jclass clazz, jint mode) {
+  (void)env; (void)clazz;
+  int old = g_tsr_mode;
+  g_tsr_mode = mode ? 1 : 0;
+  g_tsr_have_prev = 0; g_lr_have_prev = 0;   /* restart temporal history when re-enabled */
+  return old;
 }
 JNIEXPORT jint JNICALL Java_CfssRt_nativeGetFlowStats(JNIEnv* env, jclass clazz, jintArray out) {
   (void)env; (void)clazz;
@@ -827,7 +1073,9 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
   /* round 13: when the overlay EGL window surface is current, render the FINAL pass straight into
    * the default framebuffer (0) -- no full-screen FBO -> window glBlitFramebuffer, no vsync wait
    * (eglSwapInterval(0)).  Lock-present / offscreen keep FBO targets for dump + readback. */
-  int direct_win = (g_use_win && g_present != 2) && !g_tsr_mode;
+  int win_direct = (g_use_win && g_present != 2);
+  int aa_on = (g_aa_mode != 0);
+  int direct_win = win_direct && !g_tsr_mode && !aa_on;
   GLuint draw_fbo = (!g_sr_mode && direct_win) ? 0 : g_fbo;
 
   /* ---- draw source -> FBO (g_coltex) or directly to window 0 ---- */
@@ -897,10 +1145,13 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
     double t_tsr0 = now_us();
     int use_flow = 0;
     int first = !g_tsr_have_prev;
+    double t_grab0 = now_us();
     int grab = tsr_grab_lowres();
+    g_grab_us_sum += now_us() - t_grab0; g_grab_calls++;
     if (grab == 0) use_flow = tsr_run_flow();
     else { g_lr_have_prev = 0; }
     int wsrc = g_sr_mode ? g_coltex2 : g_coltex;
+    double t_gpu0 = now_us();
     glBindFramebuffer(GL_FRAMEBUFFER, g_tsrFbo[g_tsr_cur]);
     glDrawBuffers(2, (const GLenum[2]){ GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 });
     glViewport(0, 0, g_w, g_h);
@@ -927,8 +1178,11 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
     glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, 0);
     glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, 0);
     glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, 0);
+    glFinish();                               /* round 16: end of warp+fuse pass (tsr_gpu_ms) */
+    g_tsrgpu_us_sum += now_us() - t_gpu0; g_tsrgpu_calls++;
     /* copy tsrTex[cur] -> final output target (0 if window surface is current, else g_fbo) */
-    out_fbo = (g_use_win && g_present != 2) ? 0 : g_fbo;
+    double t_copy0 = now_us();
+    out_fbo = (win_direct && !aa_on) ? 0 : g_fbo;
     glBindFramebuffer(GL_FRAMEBUFFER, out_fbo);
     glViewport(0, 0, g_w, g_h);
     glUseProgram(g_prog2D);
@@ -939,10 +1193,83 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindVertexArray(0);
     glFinish();
+    g_copy_us_sum += now_us() - t_copy0; g_copy_calls++;
     GLenum et = glGetError();
     if (et != GL_NO_ERROR) { g_fail_tex++; if (g_fail_tex <= 3) LOGI("tsr pass glError 0x%x (frame %d)", et, idx); }
     g_tsr_cur = 1 - g_tsr_cur; g_tsr_have_prev = 1;
     g_tsr_us_sum += now_us() - t_tsr0; g_tsr_calls++;
+  }
+
+  /* ---- round 17: SMAA-style post AA (edge matte + directional blend, LUT-free) ---- */
+  if (aa_on) {
+    double t_aa0 = now_us();
+    GLuint src_tex = (out_fbo == (GLuint)g_fbo2) ? g_coltex2 : g_coltex;
+    GLuint final_out = win_direct ? 0 : g_fbo;
+    GLuint aa_dst = final_out;
+    int aa_copy = 0;
+    if (aa_dst == (GLuint)g_fbo && src_tex == g_coltex) { aa_dst = g_aaFboA; aa_copy = 1; }
+    glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_SCISSOR_TEST);
+    glViewport(0, 0, g_w, g_h);
+    float tw = 1.0f / (float)g_w, th = 1.0f / (float)g_h;
+    if (g_aa_mode == 1) {
+      glBindFramebuffer(GL_FRAMEBUFFER, aa_dst);
+      glUseProgram(g_progAALow);
+      glUniform1i(g_uAA_Src, 0);
+      glUniform2f(g_uAA_Texel, tw, th);
+      glUniform1f(g_uAA_Edge, g_aa_edge);
+      glUniform1i(g_uAA_HudN, g_hud_n);
+      if (g_hud_n > 0 && g_uAA_Hud >= 0) glUniform4fv(g_uAA_Hud, g_hud_n, g_hud);
+      glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, src_tex);
+      glBindVertexArray(g_vao);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      glBindVertexArray(0);
+      glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, 0);
+    } else {
+      /* pass 1: edge matte (RG = horizontal / vertical edge strength, B = luma) */
+      glBindFramebuffer(GL_FRAMEBUFFER, g_aaFboE);
+      glUseProgram(g_progAAEdge);
+      glUniform1i(g_uAE_Src, 0);
+      glUniform2f(g_uAE_Texel, tw, th);
+      glUniform1f(g_uAE_Edge, g_aa_edge);
+      glUniform1i(g_uAE_HudN, g_hud_n);
+      if (g_hud_n > 0 && g_uAE_Hud >= 0) glUniform4fv(g_uAE_Hud, g_hud_n, g_hud);
+      glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, src_tex);
+      glBindVertexArray(g_vao);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      glBindVertexArray(0);
+      /* pass 2: 9-tap tangential blend into aa_dst */
+      glBindFramebuffer(GL_FRAMEBUFFER, aa_dst);
+      glUseProgram(g_progAABlend);
+      glUniform1i(g_uAB_Src, 0);
+      glUniform1i(g_uAB_EdgeTex, 1);
+      glUniform2f(g_uAB_Texel, tw, th);
+      glUniform1f(g_uAB_Edge, g_aa_edge);
+      glUniform1i(g_uAB_HudN, g_hud_n);
+      if (g_hud_n > 0 && g_uAB_Hud >= 0) glUniform4fv(g_uAB_Hud, g_hud_n, g_hud);
+      glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, g_aaTexE);
+      glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, src_tex);
+      glBindVertexArray(g_vao);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      glBindVertexArray(0);
+      glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, 0);
+      glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    if (aa_copy) {
+      /* offscreen/lock path where src and dst would alias: copy AA result back to g_fbo */
+      glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
+      glUseProgram(g_prog2D);
+      glUniform1i(g_uTex2D, 0);
+      glUniform1f(g_uFlip2D, 0.0f);
+      glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, g_aaTexA);
+      glBindVertexArray(g_vao);
+      glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      glBindVertexArray(0);
+      glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, 0);
+    }
+    GLenum ea = glGetError();
+    if (ea != GL_NO_ERROR) { g_fail_tex++; if (g_fail_tex <= 3) LOGI("aa pass glError 0x%x (frame %d)", ea, idx); }
+    out_fbo = final_out;
+    g_aa_us_sum += now_us() - t_aa0; g_aa_calls++;
   }
 
   /* ---- dump from the output FBO (works in every present mode) ---- */
@@ -959,7 +1286,7 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
   }
 
   /* ---- present ---- */
-  if (direct_win || (g_tsr_mode && out_fbo == 0)) {
+  if (out_fbo == 0) {
     /* final pass was rendered straight into the window default FB: just swap */
     clear_egl_err();
     if (!eglSwapBuffers(g_dpy, g_winsurf)) {
@@ -1008,6 +1335,11 @@ JNIEXPORT jdouble JNICALL Java_CfssRt_nativeGetSrMs(JNIEnv* env, jclass clazz) {
   return g_sr_calls > 0 ? (g_sr_us_sum / (double)g_sr_calls) / 1000.0 : 0.0;
 }
 
+JNIEXPORT jdouble JNICALL Java_CfssRt_nativeGetAaMs(JNIEnv* env, jclass clazz) {
+  (void)env; (void)clazz;
+  return g_aa_calls > 0 ? (g_aa_us_sum / (double)g_aa_calls) / 1000.0 : 0.0;
+}
+
 JNIEXPORT jlong JNICALL Java_CfssRt_nativeGetSrCalls(JNIEnv* env, jclass clazz) {
   (void)env; (void)clazz;
   return (jlong)g_sr_calls;
@@ -1020,6 +1352,13 @@ JNIEXPORT void JNICALL Java_CfssRt_nativeClose(JNIEnv* env, jclass clazz) {
     if (g_progOES) glDeleteProgram(g_progOES);
     if (g_prog2D) glDeleteProgram(g_prog2D);
     if (g_progSR) glDeleteProgram(g_progSR);
+    if (g_progAALow) glDeleteProgram(g_progAALow);
+    if (g_progAAEdge) glDeleteProgram(g_progAAEdge);
+    if (g_progAABlend) glDeleteProgram(g_progAABlend);
+    if (g_aaTexA) glDeleteTextures(1, &g_aaTexA);
+    if (g_aaFboA) glDeleteFramebuffers(1, &g_aaFboA);
+    if (g_aaTexE) glDeleteTextures(1, &g_aaTexE);
+    if (g_aaFboE) glDeleteFramebuffers(1, &g_aaFboE);
     if (g_coltex2) glDeleteTextures(1, &g_coltex2);
     if (g_fbo2) glDeleteFramebuffers(1, &g_fbo2);
     if (g_srDownTex) glDeleteTextures(1, &g_srDownTex);

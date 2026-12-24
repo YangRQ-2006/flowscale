@@ -458,9 +458,9 @@ WebUI 游戏详情页可开关“温控自适应”并查看当前档位；状�
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| P0 | r16 验证：`--sr off` ≥55fps；`--sr lite low` sr_pass ≤3ms；触控修复 | 离屏 `--sr off` 60.1fps、`sr_pass` 2.6–2.9ms ✓；触控需 r17 重编（补 `TRUSTED_OVERLAY=16` + `Transaction.setTrustedOverlay`） |
-| P1 | SMAA 1x 后处理（`--aa off|smaa`，默认 off，≤1.5ms） | 指令见 `for_cloud/README_第十七轮指令_SMAA与触控TRUSTED_OVERLAY.md`，等 r17 产物 |
-| P2 | 降内部渲染精度（0.80）+ lite 的 fps / 功耗闭环 | 待 SMAA 后做 |
+| P0 | r16 验证：`--sr off` ≥55fps；`--sr lite low` sr_pass ≤3ms；触控修复 | ✓ r17 实测：离屏 `--sr off` 89.9fps(load 10)；`sr_pass` 2.6–3.6ms；触控 r17 修复（`setTrustedOverlay(true) ok`，`dumpsys input` 父层 NOT_TOUCHABLE\|TRUSTED_OVERLAY，logcat 无 `Not sending touch gesture`） |
+| P1 | SMAA 1x 后处理（`--aa off\|smaa`，默认 off，≤1.5ms） | ✓ r17 落地：low 0.16–0.67ms、high 0.21ms；`--sr lite low --aa smaa low` 62.1fps；`--aa off` 与 r16 一致（详见 `docs/CLOUD_BUILD_ROUND17_RESULTS.md`） |
+| P2 | 降内部渲染精度（0.80）+ lite + SMAA 的 fps / 功耗闭环 | 下一轮（`for_cloud/README_第十八轮指令_P2功耗闭环与小修正.md`） |
 | P3 | 域内微调 SR（只换权重，不改结构） | 待做（同结构 24/24 bilinear base，DIV2K val10 ≥32.7 回归） |
 | P4 | profile 加载器 + `cfss_probe` + `cfss_tune` + WebUI masks 读写 | ✓ 已落地（`docs/P4_PROFILE_TOOLCHAIN.md`），3 个样例 profile 在 `data/profiles/` |
 

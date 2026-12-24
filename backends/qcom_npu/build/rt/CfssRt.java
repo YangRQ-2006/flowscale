@@ -190,12 +190,13 @@ public class CfssRt {
         return new Object[]{sctl, surf, txn};
     }
 
-    /* android.os.InputConfig: NO_INPUT_CHANNEL=1, NOT_VISIBLE=2, NOT_FOCUSABLE=4, NOT_TOUCHABLE=8,
-     * TRUSTED_OVERLAY=16 (device r16: without TRUSTED_OVERLAY the input dispatcher keeps the overlay
-     * as an untrusted window and inputConfig stays NO_INPUT_CHANNEL) */
+    /* android.os.InputConfig: NO_INPUT_CHANNEL=1, NOT_VISIBLE=2, NOT_FOCUSABLE=4, NOT_TOUCHABLE=8 */
     private static final int INPUT_NOT_FOCUSABLE = 4;
     private static final int INPUT_NOT_TOUCHABLE = 8;
+    /* r17: InputConfig.TRUSTED_OVERLAY = 16 -- SF only forwards inputConfig to InputDispatcher for trusted overlays */
     private static final int INPUT_TRUSTED_OVERLAY = 16;
+    /* r17: --overlay-trusted auto|input|trusted|both (default both) */
+    private static String sOverlayTrusted = "both";
 
     private static boolean setField(Class<?> c, Object obj, String name, Object v) {
         try {
@@ -246,32 +247,49 @@ public class CfssRt {
 
             boolean okName = setField(iwhC, iwh, "name", name);
             boolean okCfg = setIntField(iwhC, iwh, "inputConfig",
-                    INPUT_NOT_TOUCHABLE | INPUT_NOT_FOCUSABLE | INPUT_TRUSTED_OVERLAY);
+                    INPUT_NOT_TOUCHABLE | INPUT_NOT_FOCUSABLE | INPUT_TRUSTED_OVERLAY);   /* = 28 */
             setField(iwhC, iwh, "touchableRegion", new android.graphics.Region());
             setField(iwhC, iwh, "frame", new Rect(0, 0, w, h));
             setIntField(iwhC, iwh, "displayId", 0);
             if (!okName || !okCfg) log("overlay InputWindowInfo: name/inputConfig not both applied");
 
-            Method m = txn.getClass().getDeclaredMethod("setInputWindowInfo", sc, iwhC);
-            m.setAccessible(true);
-            m.invoke(txn, sctl, iwh);
-            /* r16b: also mark the layer as a trusted overlay in SF (Transaction.setTrustedOverlay(sc, bool)) */
+            /* r17 fallback B: also fill the Java WindowManager.LayoutParams semantics + owner/token */
+            try { setIntField(iwhC, iwh, "layoutParamsType", 2038); } catch (Throwable tt) { log("  iwh.layoutParamsType: " + chain(tt)); }
+            try { setIntField(iwhC, iwh, "layoutParamsFlags", 16 | 8); } catch (Throwable tt) { log("  iwh.layoutParamsFlags: " + chain(tt)); }
             try {
-                Method tm = txn.getClass().getDeclaredMethod("setTrustedOverlay", sc, boolean.class);
-                tm.setAccessible(true);
-                tm.invoke(txn, sctl, Boolean.TRUE);
-                log("overlay setTrustedOverlay(true) ok");
-            } catch (Throwable tt) {
-                log("overlay setTrustedOverlay: " + chain(tt));
-                try {
-                    Method tm2 = txn.getClass().getDeclaredMethod("setTrustedOverlay", sc, int.class);
-                    tm2.setAccessible(true);
-                    Object r = tm2.invoke(txn, sctl, Integer.valueOf(2));
-                    log("overlay setTrustedOverlay(int 2) ok -> " + r);
-                } catch (Throwable tt2) { log("overlay setTrustedOverlay(int): " + chain(tt2)); }
+                int pid = android.os.Process.myPid(), uid = android.os.Process.myUid();
+                setIntField(iwhC, iwh, "ownerPid", pid);
+                setIntField(iwhC, iwh, "ownerUid", uid);
+                setField(iwhC, iwh, "packageName", "android");
+                setField(iwhC, iwh, "token", new android.os.Binder());
+                log("overlay iwh fallback fields set (layoutParamsType=2038 flags=24 pid=" + pid + " uid=" + uid + " token=Binder)");
+            } catch (Throwable tt) { log("overlay iwh fallback fields: " + chain(tt)); }
+
+            boolean doInput = !sOverlayTrusted.equals("trusted");
+            boolean doTrusted = !sOverlayTrusted.equals("input");
+            if (doInput) {
+                Method m = txn.getClass().getDeclaredMethod("setInputWindowInfo", sc, iwhC);
+                m.setAccessible(true);
+                m.invoke(txn, sctl, iwh);
+                log("overlay InputWindowInfo set (NOT_TOUCHABLE|NOT_FOCUSABLE|TRUSTED_OVERLAY, empty touchableRegion)"
+                        + " name=" + name + " frame=" + w + "x" + h);
             }
-            log("overlay InputWindowInfo set (NOT_TOUCHABLE|NOT_FOCUSABLE|TRUSTED_OVERLAY, empty touchableRegion)"
-                    + " name=" + name + " frame=" + w + "x" + h);
+            if (doTrusted) {
+                try {   /* r17: SF-side trusted overlay (A17 Transaction has two overloads) */
+                    Method tm = txn.getClass().getDeclaredMethod("setTrustedOverlay", sc, boolean.class);
+                    tm.setAccessible(true);
+                    tm.invoke(txn, sctl, Boolean.TRUE);
+                    log("overlay setTrustedOverlay(true) ok");
+                } catch (Throwable tt) {
+                    log("overlay setTrustedOverlay(bool): " + chain(tt));
+                    try {
+                        Method tm2 = txn.getClass().getDeclaredMethod("setTrustedOverlay", sc, int.class);
+                        tm2.setAccessible(true);
+                        tm2.invoke(txn, sctl, Integer.valueOf(2));   /* TrustedOverlay::TRUSTED */
+                        log("overlay setTrustedOverlay(int 2) ok");
+                    } catch (Throwable tt2) { log("overlay setTrustedOverlay(int): " + chain(tt2)); }
+                }
+            }
             return true;
         } catch (Throwable t) {
             log("overlay InputWindowInfo: " + chain(t));
@@ -427,7 +445,7 @@ public class CfssRt {
                                          int srMode, int srQuality, float srSharp, float srRingLo, float srRingHi,
                                          float srDown, int swapInterval,
                                          int tsrMode, float tsrTau, float tsrAmax, float tsrDetail,
-                                         float[] hudRects, int hudN);
+                                         float[] hudRects, int hudN, int aaMode, float aaEdge);
     private static native int nativeNpuInit(String sockPath, String shmDir);
     private static native int nativeAttach();
     private static native double nativeGetTsrMs();
@@ -439,6 +457,7 @@ public class CfssRt {
     private static native int nativeGetFailCounts(int[] out);
     private static native double nativeGetSrMs();
     private static native long nativeGetSrCalls();
+    private static native double nativeGetAaMs();   /* r17: SMAA pass avg ms */
     private static native void nativeClose();
 
     /* ------------------------------------------------ run state shared with the finisher thread */
@@ -476,8 +495,13 @@ public class CfssRt {
         statsLine(String.format("%s: frames=%d elapsed=%.1fs fps=%.1f draw_avg=%.2fms p50=%.2fms p95=%.2fms p99=%.2fms age_p50=%.2fms age_p95=%.2fms sr_pass_avg=%.2fms sr_calls=%d",
                 tag, n, el, n / el, avg(sLat, n) / 1000.0, pct(sLat, n, 0.5) / 1000.0, pct(sLat, n, 0.95) / 1000.0,
                 pct(sLat, n, 0.99) / 1000.0, pct(sAge, n, 0.5) / 1000.0, pct(sAge, n, 0.95) / 1000.0, srMs, srCalls)
+                + String.format(" aa_pass_avg=%.2fms", aaMs())
                 + String.format(" tsr_pass_avg=%.2fms flow_avg=%.2fms", tsrMs, flowMs)
                 + tsrBreakdown());
+    }
+
+    private static double aaMs() {
+        try { return nativeGetAaMs(); } catch (Throwable t) { return 0.0; }
     }
 
     /* round 16: CFTSR timing split -- grab(blit+readPixels) / flow socket rt / glTexSubImage2D / warp+fuse / copy */
@@ -517,6 +541,8 @@ public class CfssRt {
         float srSharp = 1.0f, srLo = 1.35f, srHi = 2.35f, srDown = -1f;
         int swapInterval = 0;  /* round 13: don't block on vsync (was default 1 on window surfaces) */
         String tsrArg = "off", npuSock = null, shmDir = "/data/local/tmp/cfss_shm";  /* round 16: default off (fps 60 -> 19 with it on) */
+        String aaArg = "off", aaQual = "low";   /* round 17: SMAA 1x post AA (off|smaa), low=1-pass, high=2-pass */
+        float aaEdge = 0.10f;
         float tsrTau = 0.030f, tsrAmax = 0.5f, tsrDetail = 0.5f;
         double tsrMinFps = 45.0;   /* round 16: auto-off CFTSR when measured fps < this (0 = never) */
         for (int i = 0; i < args.length; i++) {
@@ -547,6 +573,10 @@ public class CfssRt {
             else if (args[i].equals("--sr-sharp") && i + 1 < args.length) srSharp = Float.parseFloat(args[++i]);
             else if (args[i].equals("--sr-ring-lo") && i + 1 < args.length) srLo = Float.parseFloat(args[++i]);
             else if (args[i].equals("--sr-ring-hi") && i + 1 < args.length) srHi = Float.parseFloat(args[++i]);
+            else if (args[i].equals("--overlay-trusted") && i + 1 < args.length) sOverlayTrusted = args[++i];
+            else if (args[i].equals("--aa") && i + 1 < args.length) aaArg = args[++i];
+            else if (args[i].equals("--aa-quality") && i + 1 < args.length) aaQual = args[++i];
+            else if (args[i].equals("--aa-edge") && i + 1 < args.length) aaEdge = Float.parseFloat(args[++i]);
             else if (args[i].equals("--hud-masks") && i + 1 < args.length) hudJson = args[++i];
             else if (args[i].equals("--hud") && i + 1 < args.length) hudInline = args[++i];
         }
@@ -593,6 +623,8 @@ public class CfssRt {
         float[] hudRects = new float[64]; int[] hudN = new int[]{0};
         if (hudJson != null) loadHudJson(hudJson, hudRects, hudN, w, h);
         if (hudInline != null) parseHudInline(hudInline, hudRects, hudN, w, h);
+        int aaMode = aaArg.equals("smaa") ? (aaQual.equals("high") ? 2 : 1) : 0;
+        log(String.format("aa=%s/%s edge=%.2f overlay_trusted=%s", aaArg, aaQual, aaEdge, sOverlayTrusted));
         log("target " + w + "x" + h + " dpi=" + dpi + " overlay=" + overlay + " vflip=" + vflip
                 + " import=" + impArg + " present=" + presArg + " sr=" + srArg + "/" + srQual
                 + String.format(" sr_down=%.3f sr_sharp=%.2f swap_interval=%d", srDown, srSharp, swapInterval)
@@ -625,7 +657,7 @@ public class CfssRt {
         }
         int rc = nativeInit(ovSurf, w, h, 0, vflip, dumpPath, dumpFrame, impMode, presMode,
                 srMode, srQuality, srSharp, srLo, srHi, srDown, swapInterval,
-                tsrMode, tsrTau, tsrAmax, tsrDetail, hudRects, hudN[0]);
+                tsrMode, tsrTau, tsrAmax, tsrDetail, hudRects, hudN[0], aaMode, aaEdge);
         if (rc != 0) { log("nativeInit failed rc=" + rc); System.exit(2); }
 
         final ImageReader fReader = sReader;

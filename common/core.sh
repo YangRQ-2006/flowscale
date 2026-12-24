@@ -45,6 +45,11 @@ cfss_load_config() {
     FORCE_HIGH_REFRESH=0
     ADAPTIVE_REFRESH=1
     REFRESH_DEFAULT=auto
+    AA_MODE=off
+    AA_QUALITY=low
+    AA_EDGE=0.10
+    CFSS_RT_OVERLAY=layer
+    CFSS_OVERLAY_TRUSTED=both
     [ -f "$CFSS_CONFIG" ] && . "$CFSS_CONFIG"
     case "$POLL_INTERVAL" in
         ''|*[!0-9]*) POLL_INTERVAL=3 ;;
@@ -197,10 +202,12 @@ cfss_valid_downscale() {
 # 追加 CFSS_AA / CFSS_PROFILE。source.engine 仅允许单机 / Unity Mono / 开源引擎，
 # 且必须 risk=high + enabled=false；带 source.engine 的 profile 一律忽略。
 CFSS_AA="off"
+CFSS_AA_QUALITY="low"
+CFSS_AA_EDGE=""
 CFSS_PROFILE=""
 cfss_profile_load() {
     _pkg="$1"
-    CFSS_AA="off"; CFSS_PROFILE=""
+    CFSS_AA="off"; CFSS_AA_QUALITY="low"; CFSS_AA_EDGE=""; CFSS_PROFILE=""
     _pf="$CFSS_MODULE_DIR/data/profiles/$_pkg.json"
     [ -f "$_pf" ] || return 0
     _ps="$CFSS_MODULE_DIR/tools/profile.sh"
@@ -218,6 +225,10 @@ cfss_profile_load() {
     fi
     _v=$(sh "$_ps" "$_pkg" aa 2>/dev/null)
     case "$_v" in off|smaa) CFSS_AA="$_v" ;; esac
+    _v=$(sh "$_ps" "$_pkg" aa_quality 2>/dev/null)
+    case "$_v" in low|high) CFSS_AA_QUALITY="$_v" ;; esac
+    _v=$(sh "$_ps" "$_pkg" aa_edge 2>/dev/null)
+    case "$_v" in ''|*[!0-9.]*) ;; *) CFSS_AA_EDGE="$_v" ;; esac
     _v=$(sh "$_ps" "$_pkg" downscale 2>/dev/null)
     if [ -n "$_v" ] && { [ "$_v" = "disable" ] || cfss_valid_downscale "$_v"; }; then BASELINE_DOWNSCALE="$_v"; fi
     _v=$(sh "$_ps" "$_pkg" fps 2>/dev/null)
@@ -268,6 +279,9 @@ cfss_write_context() {
         echo "CFSS_CAP_VDISPLAY=$CAP_VDISPLAY"
         echo "CFSS_CAP_OVERLAY=$CAP_OVERLAY"
         echo "CFSS_AA=${CFSS_AA:-off}"
+        echo "CFSS_AA_QUALITY=${CFSS_AA_QUALITY:-low}"
+        echo "CFSS_AA_EDGE=${CFSS_AA_EDGE:-}"
+        echo "CFSS_OVERLAY_TRUSTED=${CFSS_OVERLAY_TRUSTED:-}"
         echo "CFSS_PROFILE=${CFSS_PROFILE:-}"
     } > "$_rt/context.env" 2>/dev/null
 }
@@ -521,10 +535,18 @@ cfss_rt_apply() {
     _rtc="$CFSS_MODULE_DIR/backends/qcom_npu/rt_ctl.sh"
     [ -x "$_rtc" ] || return 0
     [ "${FEATURE_SUPERRES:-0}" = "1" ] || [ "${FEATURE_FRAMEGEN:-0}" = "1" ] || return 0
+    # AA：profile 的 CFSS_AA 优先，其次全局 AA_MODE（r17+）
+    _aa="${CFSS_AA:-off}"
+    [ "$_aa" = "off" ] && _aa="${AA_MODE:-off}"
+    _aaq="${CFSS_AA_QUALITY:-${AA_QUALITY:-low}}"
+    _aae="${CFSS_AA_EDGE:-${AA_EDGE:-}}"
     CFSS_PACKAGE="$_pkg" CFSS_PLUGIN_DIR="${CURRENT_PLUGIN_DIR:-}" CFSS_RT_OVERLAY="${CFSS_RT_OVERLAY:-layer}" \
+      CFSS_FEATURE_SUPERRES="${FEATURE_SUPERRES:-0}" CFSS_HUD_MASKS="${HUD_MASKS:-}" \
+      CFSS_AA="$_aa" CFSS_AA_QUALITY="$_aaq" CFSS_AA_EDGE="$_aae" \
+      CFSS_OVERLAY_TRUSTED="${CFSS_OVERLAY_TRUSTED:-both}" \
       CFSS_CONTEXT_FILE="$CFSS_RUNTIME_ROOT/$_pkg/context.env" \
       sh "$_rtc" start >> "$CFSS_LOG_DIR/core.log" 2>&1 \
-      && cfss_log "rt cfss_rt started for $_pkg" \
+      && cfss_log "rt cfss_rt started for $_pkg (aa=$_aa/$_aaq overlay-trusted=${CFSS_OVERLAY_TRUSTED:-both})" \
       || cfss_log "rt cfss_rt start failed for $_pkg"
 }
 cfss_rt_stop() {

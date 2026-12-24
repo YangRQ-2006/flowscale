@@ -14,13 +14,20 @@ case "${1:-}" in
     if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then echo "already running pid=$(cat $PIDF)"; exit 0; fi
     ARGS="--stats-file $LOG_DIR/cfss_rt_stats.txt"
     case "${CFSS_FEATURE_SUPERRES:-0}" in 1|true|on) ARGS="$ARGS --sr lite";; esac
-    # P1 (r17+): post-process AA from the per-game profile / config (CFSS_AA=off|smaa)
-    case "${CFSS_AA:-off}" in
-      smaa) ARGS="$ARGS --aa smaa";;
-      smaa-high) ARGS="$ARGS --aa smaa --aa-quality high";;
-    esac
     HUD="${CFSS_HUD_MASKS:-}"
     if [ -n "$HUD" ] && [ -f "$HUD" ]; then ARGS="$ARGS --hud-masks $HUD"; fi
+    # round 17: optional SMAA post AA (CFSS_AA=off|smaa ; CFSS_AA_QUALITY=low|high ; CFSS_AA_EDGE=0.10)
+    AA="${CFSS_AA:-off}"
+    case "$AA" in
+      smaa|smaa-low|smaa-high)
+        AQ="${CFSS_AA_QUALITY:-low}"
+        [ "$AA" = "smaa-high" ] && AQ=high
+        [ "$AA" = "smaa-low" ] && AQ=low
+        ARGS="$ARGS --aa smaa --aa-quality $AQ"
+        [ -n "${CFSS_AA_EDGE:-}" ] && ARGS="$ARGS --aa-edge $CFSS_AA_EDGE"
+        ;;
+    esac
+    [ -n "${CFSS_OVERLAY_TRUSTED:-}" ] && ARGS="$ARGS --overlay-trusted $CFSS_OVERLAY_TRUSTED"
     echo "=== $(date) rt_ctl start: $ARGS $*" >> "$LOG"
     sh -c "\"$HERE/cfss_rt\" $ARGS $* >> \"$LOG\" 2>&1 & echo \$! > \"$PIDF\""
     sleep 0.2; echo "started pid=$(cat $PIDF 2>/dev/null)"

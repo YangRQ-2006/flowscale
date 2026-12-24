@@ -585,6 +585,21 @@
       stepperHtml('global-step', 'data-key="POLL_INTERVAL"', st.POLL_INTERVAL, 1, 30, 's') + '</div>';
     html += '</div>';
 
+    html += '<div class="section-title">后处理抗锯齿 SMAA（r17+）</div>';
+    html += '<div class="card">';
+    html += '<div class="row"><div class="row-main"><div class="row-title">AA 模式</div>' +
+      '<div class="row-sub">纯后处理（不依赖深度/MV）；对 SR/TSR 之后的最终输出做抗锯齿，HUD 遮罩区不处理</div></div>' +
+      '<span class="badge ' + (st.AA_MODE === 'off' ? '' : 'ok') + '">' + (st.AA_MODE === 'off' ? '关闭' : '已开启') + '</span></div>';
+    html += '<div class="card-pad" style="padding-top:0">' +
+      segHtml('global-seg', 'data-key="AA_MODE"', [{ v: 'off', t: '关闭' }, { v: 'smaa', t: 'SMAA' }], st.AA_MODE) + '</div>';
+    html += '<div class="row"><div class="row-main"><div class="row-title">AA 质量</div><div class="row-sub">low：单 pass 3×3 方向混合；high：2 pass 边沿图 + 沿边沿切向混合</div></div></div>';
+    html += '<div class="card-pad" style="padding-top:0">' +
+      segHtml('global-seg', 'data-key="AA_QUALITY"', [{ v: 'low', t: 'low' }, { v: 'high', t: 'high' }], st.AA_QUALITY) + '</div>';
+    html += '<div class="row"><div class="row-main"><div class="row-title">边沿阈值 AA_EDGE</div><div class="row-sub">越小越敏感（默认 0.10）</div></div></div>';
+    html += '<div class="card-pad" style="padding-top:0">' +
+      segHtml('global-seg', 'data-key="AA_EDGE"', [{ v: '0.05', t: '0.05' }, { v: '0.10', t: '0.10' }, { v: '0.15', t: '0.15' }, { v: '0.25', t: '0.25' }], (Number(st.AA_EDGE || 0.10).toFixed(2))) + '</div>';
+    html += '</div>';
+
     html += '<div class="footnote">配置仅写入模块目录，不修改 /system、/vendor、/boot；临时 root 重启后服务会随 root 重新拉起。</div>';
     return html;
   }
@@ -815,6 +830,10 @@
       var cur = Number(state && state[key]) || min;
       var next = Math.min(max, Math.max(min, cur + delta));
       if (next !== cur) busyRun(function () { return setGlobal(key, String(next)); });
+    } else if (action === 'global-seg') {
+      var gk = el.getAttribute('data-key');
+      var gv = el.getAttribute('data-val');
+      if (gk && gv !== null) busyRun(function () { return setGlobal(gk, gv); });
     } else if (action === 'plugin-seg') {
       var k = el.getAttribute('data-key');
       var v = el.getAttribute('data-val');

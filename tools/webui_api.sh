@@ -294,6 +294,11 @@ cmd_state() {
     echo "VIDEOBOX_PATCH=$VIDEOBOX_PATCH"
     echo "FORCE_HIGH_REFRESH=$FORCE_HIGH_REFRESH"
     echo "ADAPTIVE_REFRESH=$ADAPTIVE_REFRESH"
+    echo "AA_MODE=${AA_MODE:-off}"
+    echo "AA_QUALITY=${AA_QUALITY:-low}"
+    echo "AA_EDGE=${AA_EDGE:-0.10}"
+    echo "CFSS_OVERLAY_TRUSTED=${CFSS_OVERLAY_TRUSTED:-both}"
+    echo "CFSS_RT_OVERLAY=${CFSS_RT_OVERLAY:-layer}"
     echo "REFRESH_TARGET=$(cfss_refresh_target "$(cfss_fg_pkg)")"
     echo "FOREGROUND=$(cfss_fg_pkg)"
     if service_running; then echo "SERVICE_RUNNING=1"; else echo "SERVICE_RUNNING=0"; fi
@@ -343,41 +348,47 @@ cmd_state() {
 
 cmd_set_global() {
     _k="$1"
-    _v="$2"
+    _val="$2"
     case "$_k" in
         ENABLE_BASELINE|ENABLE_BACKENDS|ALLOW_INJECTION|OVERRIDE_EXISTING_GAME_MODE|VIDEOBOX_PATCH|FORCE_HIGH_REFRESH|ADAPTIVE_REFRESH)
-            case "$_v" in 0|1) ;; *) fail "invalid $_k value" ;; esac
+            case "$_val" in 0|1) ;; *) fail "invalid $_k value" ;; esac
             ;;
         POLL_INTERVAL)
-            case "$_v" in ''|*[!0-9]*) fail "invalid POLL_INTERVAL" ;; esac
-            [ "$_v" -ge 1 ] && [ "$_v" -le 30 ] || fail "POLL_INTERVAL out of range"
+            case "$_val" in ''|*[!0-9]*) fail "invalid POLL_INTERVAL" ;; esac
+            [ "$_val" -ge 1 ] && [ "$_val" -le 30 ] || fail "POLL_INTERVAL out of range"
+            ;;
+        # r17: SMAA / trusted overlay keys
+        AA_MODE)
+            case "$_val" in off|smaa|smaa-low|smaa-high) ;; *) fail "invalid AA_MODE (off|smaa|smaa-low|smaa-high)" ;; esac
+            ;;
+        AA_QUALITY)
+            case "$_val" in low|high) ;; *) fail "invalid AA_QUALITY (low|high)" ;; esac
+            ;;
+        AA_EDGE)
+            case "$_val" in ''|*[!0-9.]*) fail "invalid AA_EDGE" ;; esac
+            awk -v v="$_val" 'BEGIN{ exit !(v+0 >= 0.01 && v+0 <= 0.5) }' || fail "AA_EDGE out of range (0.01-0.5)"
+            ;;
+        CFSS_OVERLAY_TRUSTED)
+            case "$_val" in auto|input|trusted|both) ;; *) fail "invalid CFSS_OVERLAY_TRUSTED (auto|input|trusted|both)" ;; esac
+            ;;
+        CFSS_RT_OVERLAY)
+            case "$_val" in layer|none) ;; *) fail "invalid CFSS_RT_OVERLAY (layer|none)" ;; esac
             ;;
         *) fail "key not allowed" ;;
     esac
     cfss_ensure_dirs
     cfss_load_config
     case "$_k" in
-        ENABLE_BASELINE) ENABLE_BASELINE="$_v" ;;
-        ENABLE_BACKENDS) ENABLE_BACKENDS="$_v" ;;
-        ALLOW_INJECTION) ALLOW_INJECTION="$_v" ;;
-        OVERRIDE_EXISTING_GAME_MODE) OVERRIDE_EXISTING_GAME_MODE="$_v" ;;
-        POLL_INTERVAL) POLL_INTERVAL="$_v" ;;
-        VIDEOBOX_PATCH) VIDEOBOX_PATCH="$_v" ;;
-        FORCE_HIGH_REFRESH) FORCE_HIGH_REFRESH="$_v" ;;
-        ADAPTIVE_REFRESH) ADAPTIVE_REFRESH="$_v" ;;
+        ENABLE_BASELINE|ENABLE_BACKENDS|ALLOW_INJECTION|OVERRIDE_EXISTING_GAME_MODE|POLL_INTERVAL|VIDEOBOX_PATCH|FORCE_HIGH_REFRESH|ADAPTIVE_REFRESH|AA_MODE|AA_QUALITY|AA_EDGE|CFSS_OVERLAY_TRUSTED|CFSS_RT_OVERLAY)
+            _cfg="$CFSS_CONFIG"
+            if grep -q "^$_k=" "$_cfg" 2>/dev/null; then
+                sed -i "s|^$_k=.*|$_k=$_val|" "$_cfg" || fail "write failed"
+            else
+                printf '\n%s=%s\n' "$_k" "$_val" >> "$_cfg" || fail "append failed"
+            fi
+            ;;
     esac
-    {
-        echo "# FlowScale 全局配置（由 WebUI 或手动编辑，修改后下一轮轮询生效）"
-        echo "ENABLE_BASELINE=$ENABLE_BASELINE"
-        echo "ENABLE_BACKENDS=$ENABLE_BACKENDS"
-        echo "ALLOW_INJECTION=$ALLOW_INJECTION"
-        echo "OVERRIDE_EXISTING_GAME_MODE=$OVERRIDE_EXISTING_GAME_MODE"
-        echo "POLL_INTERVAL=$POLL_INTERVAL"
-        echo "VIDEOBOX_PATCH=$VIDEOBOX_PATCH"
-        echo "FORCE_HIGH_REFRESH=$FORCE_HIGH_REFRESH"
-        echo "ADAPTIVE_REFRESH=$ADAPTIVE_REFRESH"
-    } > "$CFSS_CONFIG.tmp" && mv "$CFSS_CONFIG.tmp" "$CFSS_CONFIG"
-    echo "OK=$_k=$_v"
+    echo "OK=$_k=$_val"
 }
 
 cmd_toggle_module() {
