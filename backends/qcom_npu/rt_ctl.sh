@@ -42,6 +42,8 @@ case "${1:-}" in
     # round 20: overlay layer votes for the display refresh rate (default 120 Hz; 0 = do not vote)
     FPS="${CFSS_OVERLAY_FPS:-120}"
     [ -n "$FPS" ] && ARGS="$ARGS --overlay-fps $FPS"
+    # r21: compat 1 = FIXED_SOURCE（默认由 cfss_rt 内置：1）
+    [ -n "${CFSS_OVERLAY_FPS_COMPAT:-}" ] && ARGS="$ARGS --overlay-fps-compat $CFSS_OVERLAY_FPS_COMPAT"
     # round 18: frame generation (mid-frame synthesis) -- needs NPU flow; CFSS_FG=on (default on; CFSS_FG=off to disable)
     FG="${CFSS_FG:-on}"
     case "${CFSS_FEATURE_FRAMEGEN:-0}" in 1|true|on)

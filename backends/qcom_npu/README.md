@@ -1422,3 +1422,42 @@ dumpsys SurfaceFlinger --latency | head -1 | awk '{print 1e9/$1 " Hz"}'
 - `cfss_rt.jar` 18 367 B（md5 `50e02060ed180d678138526e6c0823bb`）
 - `libcfss_rt.so` 未变（56 816 B，md5 `555de2256d6b710aeb13059f46c0dfca`）——本轮只改 Java 侧
 - `rt_ctl.sh` 新增 `CFSS_OVERLAY_FPS` 透传；版本仍 `v0.0.6`；SR/flow 结构未动
+
+## 第二十一轮（r21）：overlay 投票被 appRequestRanges 钳在 60 —— 试 FIXED_SOURCE / 90Hz
+
+r20 设备实测：`--overlay-fps 120` 本身生效（`overlay setFrameRate 120 ok (Transaction compat=0 strategy=0)`，SF 里我们层 `requestedFrameRate: {120.00 Hz FrameRateCompatibility::Default}`），但 `displayManagerPolicy.appRequestRanges.render=[0,60]` 来自抖音视频层 `requestedFrameRate: {60.00 Hz FrameRateCompatibility::ExactOrMultiple}` → `mFrameRateOverrides=[{uid=0,60},{uid=10334,60}]`、activeMode 60Hz。**compat=Default 压不过 app 的 ExactOrMultiple(60)**。
+
+### 本轮改动（只改 `CfssRt.java` 的 setFrameRate 参数）
+
+1. **`--overlay-fps-compat 0|1`**（`Surface.FRAME_RATE_COMPATIBILITY_DEFAULT=0` / `FIXED_SOURCE=1`），**默认改为 1** 做实验（模块侧 `CFSS_OVERLAY_FPS_COMPAT` 透传）。
+2. `applyOverlayFrameRate` 重写：
+   - 先试**请求的 compat**（默认 `1=FIXED_SOURCE`），strategy 先 0（`ONLY_IF_SEAMLESS`）再 1（`ALWAYS`）；再试另一个 compat（`0=Default`）的 0/1 —— 即 `(c0,0)→(c0,1)→(c1,0)→(c1,1)`，每次成功/失败都打日志；
+   - 回退 `Surface.setFrameRate(float,int,int)` / 2 参重载时也带上所选 compat；
+   - 成功日志：`overlay setFrameRate 120 ok (Transaction compat=1 strategy=0)`；启动日志新增 `compat=1`。
+3. 仍会在 `nativeInit` 成功后再投一次（`reassertOverlayFrameRate`）。
+4. `--overlay-fps 90`（或 60→90）无需改代码：直接命令行/`CFSS_OVERLAY_FPS=90` 传即可。
+
+### 设备侧验收（两组实验，分别跑）
+
+```sh
+M=/data/adb/modules/cfss_universal/backends/qcom_npu
+# --- 实验 A：FIXED_SOURCE + 120 ---
+$M/rt_ctl.sh start --overlay layer --fg on --overlay-fps 120 --overlay-fps-compat 1
+grep -E 'overlay setFrameRate|compat=' data/log/cfss_rt.log | tail -4
+dumpsys display | grep -o 'mFrameRateOverrides=\[[^]]*\]' | head -1
+dumpsys SurfaceFlinger | grep -o 'activeMode={id=[0-9]*, [^}]*vsyncRate=[0-9.]* Hz' | head -1
+dumpsys SurfaceFlinger | grep -o 'appRequestRanges={[^}]*}' | head -1
+dumpsys SurfaceFlinger --latency | head -1 | awk '{print 1e9/$1 " Hz"}'
+# --- 实验 B：若 120 仍 60，改 90 ---
+$M/rt_ctl.sh stop; $M/rt_ctl.sh start --overlay layer --fg on --overlay-fps 90 --overlay-fps-compat 1
+# 同样看上面 5 条
+```
+
+**判据**：`appRequestRanges render` 上限变 120（或 ≥90）、`activeMode` 变 120（或 ≥90）、latency Hz ≥ 90。若 120 不行而 90 行 → 记 90 为可用档（`CFSS_OVERLAY_FPS=90`）；都不行 → 结论：HyperOS 的 app 请求不可被第三方层覆盖，只能走用户设置（HyperOS 刷新率里的应用高刷）。
+
+**副作用**：若 `compat=1` 让别的 app（非插件包）也跑到 120，需按包名开关——`CFSS_OVERLAY_FPS` / `CFSS_OVERLAY_FPS_COMPAT` 可在 `plugin.conf` 里按包覆盖。
+
+### 产物
+
+- `cfss_rt.jar` 18 571 B（md5 `260211f6cddfa3edd76ba5271189c57d`）
+- `libcfss_rt.so` 未变；`rt_ctl.sh` 新增 `CFSS_OVERLAY_FPS_COMPAT`；版本仍 `v0.0.6`；SR/flow 未动

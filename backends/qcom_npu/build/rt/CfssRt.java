@@ -141,30 +141,46 @@ public class CfssRt {
      * --overlay-fps <hz> (default 120, 0 = do not vote). Surface.FRAME_RATE_COMPATIBILITY_DEFAULT = 0,
      * FRAME_RATE_CHANGE_ONLY_IF_SEAMLESS = 0 / FRAME_RATE_CHANGE_ALWAYS = 1. */
     private static int sOverlayFps = 120;
+    /* r21: --overlay-fps-compat 0|1 : Surface.FRAME_RATE_COMPATIBILITY_DEFAULT=0 / FIXED_SOURCE=1.
+     * r20 device test: compat=Default (0) with 120 was accepted by SF (our layer showed
+     * requestedFrameRate {120 Hz Default}) but the display policy still clamped
+     * appRequestRanges.render=[0,60] because Douyin's video layer requests 60 with ExactOrMultiple.
+     * r21 tries FIXED_SOURCE first (different priority in the policy merge) and can be switched back. */
+    private static int sOverlayFpsCompat = 1;
     private static boolean sOverlayFpsDone = false;
+
+    private static int tryTxnFrameRate(Class<?> sc, Object txn, Object sctl, float fps, int compat, int strategy) {
+        try {
+            Method m = txn.getClass().getDeclaredMethod("setFrameRate", sc, float.class, int.class, int.class);
+            m.setAccessible(true);
+            m.invoke(txn, sctl, Float.valueOf(fps), Integer.valueOf(compat), Integer.valueOf(strategy));
+            log("overlay setFrameRate " + (int) fps + " ok (Transaction compat=" + compat + " strategy=" + strategy + ")");
+            sOverlayFpsDone = true;
+            return 1;
+        } catch (Throwable t) {
+            log("overlay setFrameRate(Transaction compat=" + compat + " strategy=" + strategy + "): " + chain(t));
+            return 0;
+        }
+    }
 
     private static void applyOverlayFrameRate(Class<?> sc, Object surf, Object txn, Object sctl) {
         if (sOverlayFps <= 0) { log("overlay frame rate vote disabled (--overlay-fps 0)"); return; }
         float fps = (float) sOverlayFps;
-        /* 1st choice: Transaction.setFrameRate(SurfaceControl, float, int compatibility, int strategy) */
-        for (int[] cs : new int[][]{{0, 0}, {0, 1}, {1, 0}, {1, 1}}) {
-            try {
-                Method m = txn.getClass().getDeclaredMethod("setFrameRate", sc, float.class, int.class, int.class);
-                m.setAccessible(true);
-                m.invoke(txn, sctl, Float.valueOf(fps), Integer.valueOf(cs[0]), Integer.valueOf(cs[1]));
-                log("overlay setFrameRate " + sOverlayFps + " ok (Transaction compat=" + cs[0] + " strategy=" + cs[1] + ")");
-                sOverlayFpsDone = true;
-                return;
-            } catch (Throwable t) {
-                if (cs[0] == 0 && cs[1] == 0) log("overlay setFrameRate(Transaction 4-arg): " + chain(t));
-            }
-        }
+        int c0 = (sOverlayFpsCompat != 0) ? 1 : 0;   /* requested compat first */
+        int c1 = 1 - c0;                              /* then the other one (r20 used 0 = Default) */
+        /* 1st choice: Transaction.setFrameRate(SurfaceControl, float, int compatibility, int strategy)
+         * strategy 0 = FRAME_RATE_CHANGE_ONLY_IF_SEAMLESS, 1 = FRAME_RATE_CHANGE_ALWAYS.
+         * order: (c0,0) -> (c0,1) -> (c1,0) -> (c1,1) */
+        if (tryTxnFrameRate(sc, txn, sctl, fps, c0, 0) != 0) return;
+        if (tryTxnFrameRate(sc, txn, sctl, fps, c0, 1) != 0) return;
+        if (tryTxnFrameRate(sc, txn, sctl, fps, c1, 0) != 0) return;
+        if (tryTxnFrameRate(sc, txn, sctl, fps, c1, 1) != 0) return;
         /* 2nd choice: public Surface.setFrameRate(float, int, int) (API 30+) on our own Surface */
         try {
             if (surf instanceof Surface) {
                 Method sm = Surface.class.getMethod("setFrameRate", float.class, int.class, int.class);
-                sm.invoke(surf, Float.valueOf(fps), Integer.valueOf(0), Integer.valueOf(1));
-                log("overlay setFrameRate " + sOverlayFps + " ok (Surface.setFrameRate compat=0 strategy=1)");
+                sm.invoke(surf, Float.valueOf(fps), Integer.valueOf(sOverlayFpsCompat), Integer.valueOf(1));
+                log("overlay setFrameRate " + (int) fps + " ok (Surface.setFrameRate compat=" + sOverlayFpsCompat + " strategy=1)");
                 sOverlayFpsDone = true;
                 return;
             }
@@ -172,13 +188,13 @@ public class CfssRt {
         try {   /* last resort: the 2-arg overload (API 24+) */
             if (surf instanceof Surface) {
                 Method sm = Surface.class.getMethod("setFrameRate", float.class, int.class);
-                sm.invoke(surf, Float.valueOf(fps), Integer.valueOf(0));
-                log("overlay setFrameRate " + sOverlayFps + " ok (Surface.setFrameRate 2-arg)");
+                sm.invoke(surf, Float.valueOf(fps), Integer.valueOf(sOverlayFpsCompat));
+                log("overlay setFrameRate " + (int) fps + " ok (Surface.setFrameRate 2-arg compat=" + sOverlayFpsCompat + ")");
                 sOverlayFpsDone = true;
                 return;
             }
         } catch (Throwable t) { log("overlay setFrameRate(Surface 2-arg): " + chain(t)); }
-        log("overlay setFrameRate " + sOverlayFps + " NOT applied (no usable API) -> display stays on the app's vote");
+        log("overlay setFrameRate " + (int) fps + " NOT applied (no usable API) -> display stays on the app's vote");
     }
 
     /* ------------------------------------------------ overlay layer via SurfaceControl (hidden, reflective) */
@@ -654,6 +670,7 @@ public class CfssRt {
             else if (args[i].equals("--sr-ring-hi") && i + 1 < args.length) srHi = Float.parseFloat(args[++i]);
             else if (args[i].equals("--overlay-trusted") && i + 1 < args.length) sOverlayTrusted = args[++i];
             else if (args[i].equals("--overlay-fps") && i + 1 < args.length) sOverlayFps = Integer.parseInt(args[++i]);
+            else if (args[i].equals("--overlay-fps-compat") && i + 1 < args.length) sOverlayFpsCompat = Integer.parseInt(args[++i]);
             else if (args[i].equals("--aa") && i + 1 < args.length) aaArg = args[++i];
             else if (args[i].equals("--aa-quality") && i + 1 < args.length) aaQual = args[++i];
             else if (args[i].equals("--aa-edge") && i + 1 < args.length) aaEdge = Float.parseFloat(args[++i]);
@@ -708,7 +725,7 @@ public class CfssRt {
         if (hudInline != null) parseHudInline(hudInline, hudRects, hudN, w, h);
         int aaMode = aaArg.equals("smaa") ? (aaQual.equals("high") ? 2 : 1) : 0;
         int fgMode = (fgArg.equals("on") || fgArg.equals("1")) ? 1 : 0;
-        log(String.format("aa=%s/%s edge=%.2f overlay_trusted=%s overlay_fps=%d", aaArg, aaQual, aaEdge, sOverlayTrusted, sOverlayFps));
+        log(String.format("aa=%s/%s edge=%.2f overlay_trusted=%s overlay_fps=%d compat=%d", aaArg, aaQual, aaEdge, sOverlayTrusted, sOverlayFps, sOverlayFpsCompat));
         log(String.format("fg=%s maxflow=%.1f off_if_slow=%.0f", fgArg, fgMaxFlow, fgOffIfSlow));
         log("target " + w + "x" + h + " dpi=" + dpi + " overlay=" + overlay + " vflip=" + vflip
                 + " import=" + impArg + " present=" + presArg + " sr=" + srArg + "/" + srQual
