@@ -540,10 +540,13 @@ cfss_rt_apply() {
     [ "$_aa" = "off" ] && _aa="${AA_MODE:-off}"
     _aaq="${CFSS_AA_QUALITY:-${AA_QUALITY:-low}}"
     _aae="${CFSS_AA_EDGE:-${AA_EDGE:-}}"
+    # cfss_rt 的 NPU flow sock 必须指向当前 pkg 的 qnn_runner（否则 findNpuSock 会捡到别的残留 sock）
+    _nsock="/data/local/tmp/cfss_qnn_state/$_pkg/qnn_runner_$_pkg.sock"
     CFSS_PACKAGE="$_pkg" CFSS_PLUGIN_DIR="${CURRENT_PLUGIN_DIR:-}" CFSS_RT_OVERLAY="${CFSS_RT_OVERLAY:-layer}" \
       CFSS_FEATURE_SUPERRES="${FEATURE_SUPERRES:-0}" CFSS_FEATURE_FRAMEGEN="${FEATURE_FRAMEGEN:-0}" CFSS_HUD_MASKS="${HUD_MASKS:-}" \
       CFSS_AA="$_aa" CFSS_AA_QUALITY="$_aaq" CFSS_AA_EDGE="$_aae" \
       CFSS_OVERLAY_TRUSTED="${CFSS_OVERLAY_TRUSTED:-both}" \
+      CFSS_NPU_SOCK="$_nsock" CFSS_FG="${CFSS_FG:-on}" CFSS_FG_OFF_IF_SLOW="${CFSS_FG_OFF_IF_SLOW:-}" \
       CFSS_CONTEXT_FILE="$CFSS_RUNTIME_ROOT/$_pkg/context.env" \
       sh "$_rtc" start >> "$CFSS_LOG_DIR/core.log" 2>&1 \
       && cfss_log "rt cfss_rt started for $_pkg (aa=$_aa/$_aaq overlay-trusted=${CFSS_OVERLAY_TRUSTED:-both})" \

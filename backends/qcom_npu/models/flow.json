@@ -10,14 +10,36 @@
   "dtype": "float16",
   "graph": "flow",
   "inputs": [
-    {"name": "frames", "dims": [1, 128, 256, 6], "layout": "NHWC, channels = prev RGB(3) | next RGB(3)", "dtype": "float16", "quantization": "none"}
+    {
+      "name": "frames",
+      "dims": [
+        1,
+        64,
+        128,
+        6
+      ],
+      "layout": "NHWC, channels = prev RGB(3) | next RGB(3)",
+      "dtype": "float16",
+      "quantization": "none"
+    }
   ],
   "outputs": [
-    {"name": "flow", "dims": [1, 128, 256, 2], "layout": "NHWC, (dx, dy) in pixels for the 128x256 grid", "dtype": "float16", "quantization": "none"}
+    {
+      "name": "flow",
+      "dims": [
+        1,
+        64,
+        128,
+        2
+      ],
+      "layout": "NHWC, (dx, dy) in LR pixels for the 128x64 grid; prev->next displacement: cur(x)=prev(x-d)",
+      "dtype": "float16",
+      "quantization": "none"
+    }
   ],
-  "target_ms": 8.0,
-  "macs_per_frame": 379786208,
+  "target_ms": 5.0,
+  "macs_per_frame": 11960000,
   "params": 11839,
-  "architecture": "explicit cost-volume matcher (generation 2, replaces the collapsed FlowNetS-lite): luma(prev)/luma(next) 1x1 conv (ITU-R 601) -> luma(next) edge-replicated by Pad(edge) 4 px -> 9x9 shift conv 1->81 (every integer shift sx,sy in [-4,4], one-hot weights) -> cost = |luma(prev) - shifted luma(next)| (81 ch) -> separable 31x31 box smooth (two depthwise convs 31x1 / 1x31, group=81, Pad(edge)) -> softmax(-250 * cost) -> soft-argmax (1x1 convs with sx / sy tables) -> (dx,dy) in LR pixels",
-  "weights": "fixed analytic constants, no learned tensors; see ../../weights/flow_cv.npz and build/onnx/gen_models.py make_flow. Identical frames and all-zero input give exactly 0; -1 px shift gives dx = -1.000; DIV2K noisy translations |d| <= 4 give EPE ~0.25 px"
+  "architecture": "explicit cost-volume matcher (generation 2, round 19 lightweight A+B+C: grid 128x64, search radius 2, box window 15): luma(prev)/luma(next) 1x1 conv (ITU-R 601) -> luma(next) edge-replicated by Pad(edge) 2 px -> 5x5 shift conv 1->25 (every integer shift sx,sy in [-2,2], one-hot weights) -> cost = |luma(prev) - shifted luma(next)| (25 ch) -> separable 15x15 box smooth (depthwise 15x1/1x15, group=25, Pad(edge)) -> softmax(-250 * cost) -> soft-argmax (1x1 convs) -> (dx,dy) in LR pixels. Physical search range unchanged vs r18: 2*W/128 == 4*W/256; onnxruntime check: +0.5/+1/+2 px shifts -> +0.49/+1.00/+1.98",
+  "weights": "fixed analytic constants, no learned tensors; see ../../weights/flow_cv.npz and build/onnx/gen_models.py make_flow. Identical frames and all-zero input give ~0"
 }

@@ -461,6 +461,8 @@ public class CfssRt {
     private static native double nativeGetAaMs();   /* r17: SMAA pass avg ms */
     private static native double nativeGetFgMs();   /* r18: frame generation avg ms */
     private static native long nativeGetFgCalls();  /* r18: frame generation call count */
+    private static native long nativeGetFgPresent(); /* r19: mid frames actually presented */
+    private static native int nativeSetFgMode(int mode);  /* r19: runtime on/off (auto-off guard) */
     private static native void nativeClose();
 
     /* ------------------------------------------------ run state shared with the finisher thread */
@@ -500,7 +502,7 @@ public class CfssRt {
                 pct(sLat, n, 0.99) / 1000.0, pct(sAge, n, 0.5) / 1000.0, pct(sAge, n, 0.95) / 1000.0, srMs, srCalls)
                 + String.format(" aa_pass_avg=%.2fms", aaMs())
                 + String.format(" tsr_pass_avg=%.2fms flow_avg=%.2fms", tsrMs, flowMs)
-                + String.format(" fg_pass_avg=%.2fms fg_calls=%d", fgMs(), fgCalls())
+                + String.format(" fg_pass_avg=%.2fms fg_calls=%d fg_present=%d", fgMs(), fgCalls(), fgPresent())
                 + tsrBreakdown());
     }
 
@@ -514,6 +516,10 @@ public class CfssRt {
 
     private static long fgCalls() {
         try { return nativeGetFgCalls(); } catch (Throwable t) { return 0L; }
+    }
+
+    private static long fgPresent() {
+        try { return nativeGetFgPresent(); } catch (Throwable t) { return 0L; }
     }
 
     /* round 16: CFTSR timing split -- grab(blit+readPixels) / flow socket rt / glTexSubImage2D / warp+fuse / copy */
@@ -557,6 +563,7 @@ public class CfssRt {
         float aaEdge = 0.10f;
         String fgArg = "off";                   /* round 18: frame generation (mid-frame synthesis) */
         float fgMaxFlow = 64.0f;
+        double fgOffIfSlow = 30.0;              /* round 19: auto-off fg when measured fps < this for 2 s (0 = never) */
         float tsrTau = 0.030f, tsrAmax = 0.5f, tsrDetail = 0.5f;
         double tsrMinFps = 45.0;   /* round 16: auto-off CFTSR when measured fps < this (0 = never) */
         for (int i = 0; i < args.length; i++) {
@@ -593,6 +600,7 @@ public class CfssRt {
             else if (args[i].equals("--aa-edge") && i + 1 < args.length) aaEdge = Float.parseFloat(args[++i]);
             else if (args[i].equals("--fg") && i + 1 < args.length) fgArg = args[++i];
             else if (args[i].equals("--fg-maxflow") && i + 1 < args.length) fgMaxFlow = Float.parseFloat(args[++i]);
+            else if (args[i].equals("--fg-off-if-slow") && i + 1 < args.length) fgOffIfSlow = Double.parseDouble(args[++i]);
             else if (args[i].equals("--hud-masks") && i + 1 < args.length) hudJson = args[++i];
             else if (args[i].equals("--hud") && i + 1 < args.length) hudInline = args[++i];
         }
@@ -642,7 +650,7 @@ public class CfssRt {
         int aaMode = aaArg.equals("smaa") ? (aaQual.equals("high") ? 2 : 1) : 0;
         int fgMode = (fgArg.equals("on") || fgArg.equals("1")) ? 1 : 0;
         log(String.format("aa=%s/%s edge=%.2f overlay_trusted=%s", aaArg, aaQual, aaEdge, sOverlayTrusted));
-        log(String.format("fg=%s maxflow=%.1f", fgArg, fgMaxFlow));
+        log(String.format("fg=%s maxflow=%.1f off_if_slow=%.0f", fgArg, fgMaxFlow, fgOffIfSlow));
         log("target " + w + "x" + h + " dpi=" + dpi + " overlay=" + overlay + " vflip=" + vflip
                 + " import=" + impArg + " present=" + presArg + " sr=" + srArg + "/" + srQual
                 + String.format(" sr_down=%.3f sr_sharp=%.2f swap_interval=%d", srDown, srSharp, swapInterval)
@@ -685,6 +693,8 @@ public class CfssRt {
         final double fSeconds = seconds;
         final boolean fTsrGuard = (tsrMode != 0) && tsrMinFps > 0;
         final double fTsrMinFps = tsrMinFps;
+        final boolean fFgGuard = (fgMode != 0) && fgOffIfSlow > 0;
+        final double fFgMinFps = fgOffIfSlow;
         sTStart = SystemClock.uptimeMillis();
         Thread worker = new Thread(new Runnable() {
             public void run() {
@@ -696,7 +706,9 @@ public class CfssRt {
                 long deadline = sTStart + (long) (fSeconds * 1000.0);
                 /* round 16: CFTSR auto-off guard -- if fps stays below fTsrMinFps for 2 s, switch TSR off */
                 boolean tsrLive = fTsrGuard;
+                boolean fgLive = fFgGuard;
                 long gWinMs = SystemClock.uptimeMillis(); int gWinFrames = 0; int gLowStreak = 0;
+                long fWinMs = gWinMs; int fWinFrames = 0; int fLowStreak = 0;
                 while (SystemClock.uptimeMillis() < deadline) {
                     int done; synchronized (sLock) { done = sNFrames; }
                     if (fMaxFrames > 0 && done >= fMaxFrames) break;
@@ -733,6 +745,22 @@ public class CfssRt {
                                 tsrLive = false;
                                 log(String.format("tsr auto-off: fps %.1f < %.0f for 2 s -> CFTSR disabled (was mode=%d)", fps, fTsrMinFps, old));
                                 statsLine(String.format("tsr auto-off @frame=%d: fps=%.1f < %.0f", nf, fps, fTsrMinFps));
+                            }
+                        }
+                    }
+                    if (fgLive) {
+                        long nowMs = SystemClock.uptimeMillis();
+                        int nf; synchronized (sLock) { nf = sNFrames; }
+                        if (nowMs - fWinMs >= 1000) {
+                            double fps = (nf - fWinFrames) * 1000.0 / (nowMs - fWinMs);
+                            fWinMs = nowMs; fWinFrames = nf;
+                            if (fps < fFgMinFps) fLowStreak++; else fLowStreak = 0;
+                            if (fLowStreak >= 2) {
+                                int old = -1;
+                                try { old = nativeSetFgMode(0); } catch (Throwable t) { log("nativeSetFgMode: " + chain(t)); }
+                                fgLive = false;
+                                log(String.format("fg auto-off: fps %.1f < %.0f for 2 s -> frame generation disabled (was mode=%d)", fps, fFgMinFps, old));
+                                statsLine(String.format("fg auto-off @frame=%d: fps=%.1f < %.0f", nf, fps, fFgMinFps));
                             }
                         }
                     }

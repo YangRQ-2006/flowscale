@@ -1311,3 +1311,78 @@ $M/cfss_rt --overlay none --sr off --fg on --seconds 10 --stats-every 60
 - `--fg on` 与 `--sr-tsr on` 共用同一套 NPU flow / `g_lr_*` 缓冲，**不建议同时开**（TSR 默认 off）；
 - 只支持 swap 路径（`--present lock` / `ANativeWindow_lock` 路径不二次 present，仅出原帧）；
 - 中间帧在 `fg_render_mid` 内 `glFinish` + `eglSwapBuffers`，每帧两次 present；`fg_pass_avg` 含 copy/grab/flow IPC/GPU/present 全流程，预期主要开销仍是 NPU flow IPC（r16 实测 26.69ms 档，取决于当时负载）。
+
+## 第十九轮（r19）：flow 轻量化（插帧实时瓶颈）+ `--fg` 保护与统计
+
+r18 实测（`--fg on`）：链路通、中间帧渲染+present、无 glError，但 `flow_ipc_avg 28ms`（`qnn_runner stats: flow_ms=23.232`）→ `fg_pass 40ms` → 21 fps。瓶颈 = NPU flow 推理。本轮把 flow 从"能跑"压到"实时"。
+
+### 1. flow cost-volume 轻量化：A+B+C 全做
+
+| 项 | r18（gen2） | r19（轻量） | 变化 |
+|---|---|---|---|
+| 网格 `frames`（ONNX NCHW） | `[1,6,128,256]` | `[1,6,64,128]`（导出 NHWC `[1,64,128,6]`） | 像素 /4 |
+| 搜索半径 `CV_R` / 候选数 K | 4 / 81（9×9 shift conv） | 2 / 25（5×5 shift conv） | 通道 /3.24 |
+| 盒滤波窗口 `CV_SMOOTH` | 31×31（两遍 depthwise 31-tap） | 15×15（两遍 15-tap） | 窗 /4.1 |
+| MACs/帧 | 379.8 M | **~12.0 M** | **~1/32** |
+| `models/flow.bin` 体积 | 1 037 288 B | **140 264 B** | /7.4 |
+| `models/flow_v79.bin` | 1 029 096 B | **136 168 B** | /7.6 |
+
+**物理感受野没缩**：`2×W/128 = 4×W/256`（1280 宽都是 ±20 px 搜索范围），15 px LR 窗口在输出像素上也和原来 31 px 相当（粗化网格抵消了窗口减半）；只是位移量化从 4.2 px/格 变为 8.4 px/格（1080p），靠 soft-argmax 的亚像素连续性兜底。onnxruntime 自检：±0.5 / ±1 / ±2 px 平移 → +0.49 / +1.00 / +1.98（方向、精度正确）；identical frames 与全零输入仍 ~0。
+
+同步修改的 5 处：
+1. `build/onnx/gen_models.py`：`FLOW_H, FLOW_W = 64, 128`、`CV_R = 2`、`CV_SMOOTH = 15`，输入/输出 shape 与 `verify()` 全部按新尺寸；重新生成 `build/onnx/flow.onnx`（7 133 B）与 `weights/flow_cv.npz`（shift_w `[25,1,5,5]`、radius 2、smooth 15）。**未改 `sr_x2.onnx` / `sr_x2*.bin`**。
+2. `build/scripts/convert_all.sh`：`-d frames 1,6,64,128`。
+3. `build/runner/qnn_runner.c`：**无需改**（`in_feed_bytes/output_bytes/infer_mem` 全按模型元数据动态取，`flow_mem`/`flow_fd`/`flow` 自动适配 128×64；`flow_mad_of` 的像素上限是 cap 不绑定）。
+4. `cfss_rt_jni.c`：`FLOW_FW 128` / `FLOW_FH 64`（`g_lr_*` 大小 `3×W×H float`、`g_flow_data 2×W×H`、shm `W*H*6+W*H*2` float 都按宏推导，自动跟着变）；`FRAG_TSR` 的 `uFlowSize = (128,64)`。
+5. `pipeline/cfss_offline.c`：`FW=128, FH=64`（`legacy_two_frame` 与多帧 TSR 路径两处），重编 `cfss_offline`（29 456 B，md5 `20aea41f…`）。
+
+> `models/flow.json` 已更新为 `[1,64,128,6] -> [1,64,128,2]`、`target_ms 5.0`、`macs_per_frame ~11.96M`。
+
+### 2. 附带修掉 r18 的一个方向 bug（`FRAG_FG`）
+
+flow 模型实测语义是 **prev→next 位移 d**（`b(x)=a(x-d)` 时输出 `dx=+d`，已用 onnxruntime 验证）。r18 的 `FRAG_FG` 照 `warp_blend.frag` 注释写了 `prev(+0.5d) / cur(-0.5d)`，符号相反（`FRAG_TSR` 用 `prev(x-d)` 才是对的）。r19 改为：
+
+```
+mid(x,y) = 0.5 * prev(x - 0.5*d) + 0.5 * cur(x + 0.5*d)
+```
+
+（这也解释了 r18 快速运动为什么会有鬼影——方向反了，是"双影"而不是纯拖影；邻域 min/max±0.02 钳制保留。）`cfss_offline.c` 的 `legacy_two_frame` 里的 mid 公式未改（仅离线复现用），如要离线对齐可同改。
+
+### 3. `--fg` 的保护与统计
+
+- `--fg-off-if-slow <fps>`（默认 30，0=不启用）：与 `--tsr-min-fps` 同构——1 s 窗口 fps 连续 2 次低于阈值 → 调 `nativeSetFgMode(0)` 运行时关 fg，日志 `fg auto-off: fps .. < .. for 2 s -> frame generation disabled (was mode=1)`，stats 文件追加 `fg auto-off @frame=N: fps=.. < ..`
+- JNI 新增 `nativeGetFgPresent()` / `nativeSetFgMode(int)`；`fg_present_mid()` 返回 1 时计数
+- `stats` 行：`fg_pass_avg=%.2fms fg_calls=%d fg_present=%d`（`--fg off` 时三者恒 0）
+- `rt_ctl.sh`：`CFSS_FG_OFF_IF_SLOW` 可选透传 `--fg-off-if-slow`
+- 保留 `--fg off` 默认；`--fg on` 仍由 `CFSS_FEATURE_FRAMEGEN=1 && CFSS_FG!=off` 驱动
+
+### 4. 产物
+
+- `libcfss_rt.so` 56 816 B（md5 `555de2256d6b710aeb13059f46c0dfca`）、`cfss_rt.jar` 17 457 B（md5 `a3fa2ac018187409a5b60e85a9990ae2`）
+- `models/flow.bin` 140 264 B（md5 `e7c7dc316246f89a992bbe850533c297`）、`models/flow_v79.bin` 136 168 B（md5 `6c745a2234ebcd43e96d45aece3f9f61`）
+- `cfss_offline` 重编（md5 `20aea41f50f7e3d5a8fa8967fa0fa1f8`）；`sr_x2*.bin` 未动
+- 版本仍 `v0.0.6`
+
+### 5. 设备侧验收
+
+```sh
+M=/data/adb/modules/cfss_universal/backends/qcom_npu
+# 0) 确认拿到新 flow 模型（尺寸变了）
+ls -l $M/models/flow.bin                 # ~140KB (was ~1.0MB)
+$M/backend.sh stop com.ss.android.ugc.aweme 2>/dev/null; $M/backend.sh start com.ss.android.ugc.aweme
+$M/qnn_runner --sock /data/local/tmp/cfss_qnn_state/com.ss.android.ugc.aweme/qnn_runner_com.ss.android.ugc.aweme.sock stats 2>/dev/null | head -2
+# 1) 纯 flow 计时（同一负载条件下）
+$M/cfss_rt --overlay none --sr off --fg on --seconds 10 --stats-every 60 --stats-file /data/local/tmp/r19_stats.txt
+grep -E "fg=|fg pass ready" /data/adb/modules/cfss_universal/data/log/cfss_rt.log | tail -3
+tail -2 /data/local/tmp/r19_stats.txt
+#    期望：flow_ipc_avg <= 5ms、fg_pass_avg <= 8ms、fps >= 40、fg_present > 0（只算 visible/overlay 档）
+# 2) 离屏 + SR：--sr lite --fg on  期望 sr+fg >= 30fps
+# 3) 保护：--fg on --fg-off-if-slow 60，确认 fps 掉到 60 以下 2s 后出现 "fg auto-off @frame="
+# 4) overlay：--overlay layer --sr lite --aa smaa --fg on，快速运动看鬼影是否比 r18 明显减轻
+```
+
+**预期数字对比（flow_mem 纯 NPU `flow_ms`）**：r18 高负载 23.2 ms（r9 空载 5.2–5.9 ms）→ r19 MAC 1/32、体积 1/7.4，**同负载下目标 ≤2 ms、验收线 ≤5 ms**（以设备实测为准，本轮 vm 无 NPU 无法给实测值）。
+
+### 6. hard NO（沿用）
+
+不加大网络（SR/flow 都只减不加）、不做 GAN、不默认开 TSR、不搞注入/拆包拿 MV。

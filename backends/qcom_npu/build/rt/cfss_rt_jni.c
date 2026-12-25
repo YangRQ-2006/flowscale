@@ -430,12 +430,15 @@ static const char* FRAG_FG =
   "  float dl = length(d);\n"
   "  if (dl > uMaxFlow) d *= uMaxFlow / max(dl, 1e-6);\n"
   "  vec2 off = 0.5 * d / uSize;\n"
-  "  vec3 a = texture(uPrev, vUv + off).rgb;\n"
-  "  vec3 b = texture(uNext, vUv - off).rgb;\n"
+  /* flow = prev->next displacement d: cur(x) = prev(x - d), so mid(x) = 0.5*prev(x - 0.5d) + 0.5*cur(x + 0.5d)
+   * (round 19: r18 followed warp_blend.frag's +off/-off, which is the reverse sign and produced ghosting) */
+  "  vec3 a = texture(uPrev, vUv - off).rgb;\n"
+  "  vec3 b = texture(uNext, vUv + off).rgb;\n"
   "  vec3 mid = 0.5 * a + 0.5 * b;\n"
+  "  vec3 c1 = texture(uNext, vUv - off).rgb;\n"
   "  vec3 c2 = texture(uNext, vUv + off).rgb;\n"
-  "  vec3 mn = min(min(cur, a), min(b, c2));\n"
-  "  vec3 mx = max(max(cur, a), max(b, c2));\n"
+  "  vec3 mn = min(min(cur, a), min(b, c1));\n"
+  "  vec3 mx = max(max(cur, a), max(b, c1));\n"
   "  mid = clamp(mid, mn - 0.02, mx + 0.02);\n"
   "  oColor = vec4(clamp(mid, 0.0, 1.0), 1.0);\n"
   "}\n";
@@ -455,8 +458,8 @@ static double g_flowup_us_sum = 0.0; static int g_flowup_calls = 0;
 static double g_tsrgpu_us_sum = 0.0; static int g_tsrgpu_calls = 0;
 static double g_copy_us_sum = 0.0; static int g_copy_calls = 0;
 
-#define FLOW_FW 256
-#define FLOW_FH 128
+#define FLOW_FW 128   /* round 19 (A): flow grid 256x128 -> 128x64 (matches models/flow.bin) */
+#define FLOW_FH 64
 static int g_npu_fd = -1;
 static char g_flow_shm_path[512] = {0};
 static void* g_flow_map = NULL; static size_t g_flow_map_len = 0;
@@ -510,6 +513,7 @@ static GLuint g_progFG = 0, g_fgTexPrev = 0, g_fgTexCur = 0, g_fgTexMid = 0, g_f
 static GLint g_uFgPrev = -1, g_uFgNext = -1, g_uFgFlow = -1, g_uFgSize = -1, g_uFgFlowSize = -1, g_uFgMaxFlow = -1, g_uFgHud = -1, g_uFgHudN = -1;
 static int g_fg_have_prev = 0;
 static double g_fg_us_sum = 0.0; static int g_fg_calls = 0; static int g_fg_fail = 0;
+static long g_fg_present = 0;   /* round 19: number of mid frames actually presented */
 
 
 static GLuint compile(GLenum type, const char* src) {
@@ -1495,7 +1499,7 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
       else g_lr_have_prev = 0;
       if (got) {
         fg_render_mid();
-        if (win_direct) fg_present_mid();
+        if (win_direct) { if (fg_present_mid() == 1) g_fg_present++; }
         /* swap prev <-> cur and rebind g_fgCurFbo to the new cur texture */
         GLuint tmp = g_fgTexPrev; g_fgTexPrev = g_fgTexCur; g_fgTexCur = tmp;
         glBindFramebuffer(GL_FRAMEBUFFER, g_fgCurFbo);
@@ -1618,6 +1622,21 @@ JNIEXPORT jdouble JNICALL Java_CfssRt_nativeGetFgMs(JNIEnv* env, jclass clazz) {
 JNIEXPORT jlong JNICALL Java_CfssRt_nativeGetFgCalls(JNIEnv* env, jclass clazz) {
   (void)env; (void)clazz;
   return (jlong)g_fg_calls;
+}
+
+/* round 19: mid frames that were actually presented (fg_present_mid() == 1) */
+JNIEXPORT jlong JNICALL Java_CfssRt_nativeGetFgPresent(JNIEnv* env, jclass clazz) {
+  (void)env; (void)clazz;
+  return (jlong)g_fg_present;
+}
+
+/* round 19: runtime enable/disable of the fg pass (auto-off guard below --fg-off-if-slow fps) */
+JNIEXPORT jint JNICALL Java_CfssRt_nativeSetFgMode(JNIEnv* env, jclass clazz, jint mode) {
+  (void)env; (void)clazz;
+  int old = g_fg_mode;
+  g_fg_mode = mode ? 1 : 0;
+  g_fg_have_prev = 0; g_lr_have_prev = 0;   /* restart temporal history when re-enabled */
+  return old;
 }
 
 JNIEXPORT jlong JNICALL Java_CfssRt_nativeGetSrCalls(JNIEnv* env, jclass clazz) {

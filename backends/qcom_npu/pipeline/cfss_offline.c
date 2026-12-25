@@ -2,7 +2,7 @@
  * cfss_offline - offline frame-generation / super-resolution pipeline test.
  *
  * Reads two 256x256x3 float32 RGB frames (or generates a synthetic pair),
- * asks the qnn_runner daemon for optical flow (128x256x2), warps/blends an
+ * asks the qnn_runner daemon for optical flow (128x64x2), warps/blends an
  * intermediate frame on CPU, then asks the daemon for SR x2 (512x512x3).
  *
  * Build (cloud, NDK r27b):
@@ -245,7 +245,7 @@ static int qnn_sr(ipc_t* c, const float* in, size_t in_f, float* out, size_t out
   return 0;
 }
 
-/* Flow: in = 128x256x6 floats, out = 128x256x2 floats, optional static skip */
+/* Flow: in = 128x64x6 floats, out = 128x64x2 floats, optional static skip */
 static int qnn_flow(ipc_t* c, const float* in, size_t in_f, float* out, size_t out_f, double thresh,
                     const char* in_path, const char* out_path, double* daemon_ms, char* resp, size_t rn) {
   char cmd[1200];
@@ -329,7 +329,7 @@ static int legacy_two_frame(ipc_t* ipc, const char* prev_path, const char* next_
   }
 
   /* build flow input: 128x256x6 = downscaled prev | next (NHWC) */
-  const int FW = 256, FH = 128;
+  const int FW = 128, FH = 64;   /* round 19: flow grid 128x64 */
   float* low_prev = (float*)calloc((size_t)FW * FH * 3u, sizeof(float));
   float* low_next = (float*)calloc((size_t)FW * FH * 3u, sizeof(float));
   float* flow_in = (float*)calloc((size_t)FW * FH * 6u, sizeof(float));
@@ -605,9 +605,9 @@ static void usage(void) {
           "  --shm         use sr_mem/flow_mem shared memory instead of raw files\n"
           "  --detail <k>  put back k x the SR high frequency after fusion (default 0.5)\n"
           "  --tau <v>     fixed fusion confidence scale (default: adaptive, 1.2 x mean |SR-warped| clamped to [0.010, 0.060])\n"
-          "  --dump-flow <path>  append every computed flow field (f32, FW x FH x 2 = 128 x 256 x 2 per frame,\n"
+          "  --dump-flow <path>  append every computed flow field (f32, FW x FH x 2 = 128 x 64 x 2 per frame,\n"
           "                dx then dy, LR pixels, frame order 1..N-1) to <path>; prints per-frame flow stats\n"
-          "  --flow-scale  flow units -> LR pixels multiplier (default: W/FW, H/FH = 1,2).\n"
+          "  --flow-scale  flow units -> LR pixels multiplier (default: W/FW, H/FH = 2,4).\n"
           "                Raise it if warp_resid stays large and psnr_tsr drops below psnr_sr.\n"
           "  --ref         HR ground truth, float32 512x512x3 raw; one per frame (or a single last frame)\n"
           "  --skip-static flow static-skip MAD threshold in 0..1 (0 disables the skip)\n"
@@ -704,7 +704,7 @@ int main(int argc, char** argv) {
   char* ref_dup = ref_arg ? strdup(ref_arg) : NULL;
   if (ref_dup) nr = split_list(ref_dup, rlist, 64);
 
-  const int W2 = W * 2, H2 = H * 2, FW = 256, FH = 128;
+  const int W2 = W * 2, H2 = H * 2, FW = 128, FH = 64;   /* round 19: flow grid 128x64 */
   const size_t ff = (size_t)W * H * 3u, hf = (size_t)W2 * H2 * 3u, hp = (size_t)W2 * H2;
   float** frames = (float**)calloc((size_t)nf, sizeof(float*));
   for (int i = 0; i < nf; i++) {

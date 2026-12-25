@@ -28,11 +28,14 @@ case "${1:-}" in
         ;;
     esac
     [ -n "${CFSS_OVERLAY_TRUSTED:-}" ] && ARGS="$ARGS --overlay-trusted $CFSS_OVERLAY_TRUSTED"
-    # round 18: frame generation (mid-frame synthesis) -- needs NPU flow; CFSS_FG=on (default on; set CFSS_FG=off to disable)
+    # round 18: frame generation (mid-frame synthesis) -- needs NPU flow; CFSS_FG=on (default on; CFSS_FG=off to disable)
     FG="${CFSS_FG:-on}"
     case "${CFSS_FEATURE_FRAMEGEN:-0}" in 1|true|on)
       if [ "$FG" != "off" ] && [ "$FG" != "0" ]; then
         ARGS="$ARGS --fg on --fg-maxflow ${CFSS_FG_MAXFLOW:-64}"
+        # 默认不自动关 fg：cfss_rt 内置的 --fg-off-if-slow 默认 30 会在冷启动前 2 s（fps 14）误触发把 fg 关掉。
+        # 需要的话用 CFSS_FG_OFF_IF_SLOW=<fps> 显式开启。
+        ARGS="$ARGS --fg-off-if-slow ${CFSS_FG_OFF_IF_SLOW:-0}"
       fi
       ;;
     esac
