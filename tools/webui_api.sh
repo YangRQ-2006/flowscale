@@ -470,15 +470,27 @@ _masks_rows() {
 # 用 rows 重写 hud_masks.json（把旧文件的 screen 对象压缩成一行保留；没有则默认）
 _masks_rewrite() {
     _f="$1"; _rows="$2"
+    # screen 段：逐字符扫描取 "screen": {...} 这一个对象（老写法按行取会把同行的 "regions":[...] 也带进来，
+    # 造成重写后文件里有两份 regions → 掩码翻倍）
     _scr=$(awk '
       /"screen"[ ]*:/ {
-        line=$0
-        d=line; d += gsub(/\{/, "{", d); d -= gsub(/\}/, "}", d)
-        acc=line
-        if (d>0) { while ((getline nxt) > 0) { acc = acc " " nxt; dd=nxt; d += gsub(/\{/, "{", dd); d -= gsub(/\}/, "}", dd); if (d<=0) break } }
-        gsub(/[[:space:]]+/, " ", acc)
-        sub(/^ /, "", acc); sub(/ $/, "", acc)
-        print acc; exit
+        idx = index($0, "\"screen\"")
+        rest = substr($0, idx)
+        p = index(rest, "{")
+        if (p > 0) {
+          out = substr(rest, 1, p - 1)
+          d = 0; s = substr(rest, p)
+          i = 1; n = length(s)
+          while (i <= n) {
+            c = substr(s, i, 1); out = out c
+            if (c == "{") d++
+            else if (c == "}") { d--; if (d == 0) break }
+            i++
+          }
+          gsub(/[[:space:]]+/, " ", out)
+          sub(/^ /, "", out); sub(/ $/, "", out)
+          print out; exit
+        }
       }' "$_f" 2>/dev/null | sed 's/^[[:space:]]*//; s/,$//')
     [ -n "$_scr" ] || _scr='"screen": { "reference": "landscape" }'
     {

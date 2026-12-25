@@ -15,6 +15,17 @@ case "${1:-}" in
     ARGS="--stats-file $LOG_DIR/cfss_rt_stats.txt --seconds ${CFSS_RT_SECONDS:-86400}"
     case "${CFSS_FEATURE_SUPERRES:-0}" in 1|true|on) ARGS="$ARGS --sr lite";; esac
     HUD="${CFSS_HUD_MASKS:-}"
+    # HUD 掩码：插件 plugin.conf 里 HUD_MASKS 写的是相对文件名（hud_masks.json），
+    # 直接 [ -f "$HUD" ] 在当前目录找不到 → 之前 --hud-masks 从未生效（日志 hud=0）。
+    # 这里解析为绝对路径：绝对路径 → $CFSS_PLUGIN_DIR/$HUD → $MOD/plugins/<pkg>/$HUD。
+    if [ -n "$HUD" ]; then
+      case "$HUD" in
+        /*) ;;
+        *) if [ -n "${CFSS_PLUGIN_DIR:-}" ] && [ -f "$CFSS_PLUGIN_DIR/$HUD" ]; then HUD="$CFSS_PLUGIN_DIR/$HUD"
+           elif [ -n "${CFSS_PACKAGE:-}" ] && [ -f "$MOD/plugins/$CFSS_PACKAGE/$HUD" ]; then HUD="$MOD/plugins/$CFSS_PACKAGE/$HUD"
+           fi ;;
+      esac
+    fi
     if [ -n "$HUD" ] && [ -f "$HUD" ]; then ARGS="$ARGS --hud-masks $HUD"; fi
     # round 17: optional SMAA post AA (CFSS_AA=off|smaa ; CFSS_AA_QUALITY=low|high ; CFSS_AA_EDGE=0.10)
     AA="${CFSS_AA:-off}"
