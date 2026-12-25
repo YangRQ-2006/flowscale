@@ -549,6 +549,18 @@ cfss_rt_apply() {
       && cfss_log "rt cfss_rt started for $_pkg (aa=$_aa/$_aaq overlay-trusted=${CFSS_OVERLAY_TRUSTED:-both})" \
       || cfss_log "rt cfss_rt start failed for $_pkg"
 }
+cfss_rt_alive() {
+    [ -f /data/local/tmp/cfss_rt.pid ] || return 1
+    _p=$(cat /data/local/tmp/cfss_rt.pid 2>/dev/null)
+    case "$_p" in ''|*[!0-9]*) return 1 ;; esac
+    [ -d "/proc/$_p" ] || return 1
+    # app_process 的 /proc/pid/cmdline 可能因权限读空；退而看 comm（CfssRt 的 comm 也是 app_process 派生名）
+    if [ -r "/proc/$_p/cmdline" ]; then
+        tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null | grep -q -E 'CfssRt|cfss_rt' && return 0
+        [ -r "/proc/$_p/comm" ] && grep -q -E 'CfssRt|cfss_rt' "/proc/$_p/comm" 2>/dev/null && return 0
+    fi
+    return 0   # pid 存在就认为活着（避免误重启；进程真死时 /proc/pid 会消失）
+}
 cfss_rt_stop() {
     _rtc="$CFSS_MODULE_DIR/backends/qcom_npu/rt_ctl.sh"
     [ -x "$_rtc" ] || return 0
@@ -909,6 +921,11 @@ core_main() {
                     cfss_log "plugin config changed for $CURRENT_PKG, re-applying"
                     cfss_apply_package "$CURRENT_PKG" "$_pdir"
                     LAST_SIG="$_sig"
+                elif { [ "${FEATURE_SUPERRES:-0}" = "1" ] || [ "${FEATURE_FRAMEGEN:-0}" = "1" ]; } \
+                     && [ "$PLUGIN_ENABLED" = "1" ] && ! cfss_rt_alive; then
+                    # cfss_rt 进程不在了（例如被 --seconds 到点退出 / 被杀）→ 重新拉起
+                    cfss_log "rt cfss_rt not running for $CURRENT_PKG, restarting"
+                    cfss_rt_apply "$CURRENT_PKG"
                 elif [ "$PLUGIN_TYPE" = "game" ] && [ "$PLUGIN_ENABLED" = "1" ] && [ "$FEATURE_BASELINE" = "1" ] && [ "$ADAPTIVE_ENABLED" = "1" ] && [ "$ENABLE_BASELINE" = "1" ]; then
                     # 温控自适应：每轮检查温度档位；档位变化时重设 GameManager 降采样/帧率并联动后端
                     cfss_adaptive_update "$CURRENT_PKG"

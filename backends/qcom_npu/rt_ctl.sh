@@ -12,7 +12,9 @@ case "${1:-}" in
   start)
     shift
     if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then echo "already running pid=$(cat $PIDF)"; exit 0; fi
-    ARGS="--stats-file $LOG_DIR/cfss_rt_stats.txt"
+    # ⚠️ cfss_rt 的 --seconds 默认 10 秒后自动退出（devel 调试用）。常驻运行必须显式给一个长时长，
+    #    否则增强只生效 10 秒就没了。CFSS_RT_SECONDS 可覆盖（测试时给 8 之类）。
+    ARGS="--stats-file $LOG_DIR/cfss_rt_stats.txt --seconds ${CFSS_RT_SECONDS:-86400}"
     case "${CFSS_FEATURE_SUPERRES:-0}" in 1|true|on) ARGS="$ARGS --sr lite";; esac
     HUD="${CFSS_HUD_MASKS:-}"
     if [ -n "$HUD" ] && [ -f "$HUD" ]; then ARGS="$ARGS --hud-masks $HUD"; fi
