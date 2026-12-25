@@ -1386,3 +1386,39 @@ tail -2 /data/local/tmp/r19_stats.txt
 ### 6. hard NO（沿用）
 
 不加大网络（SR/flow 都只减不加）、不做 GAN、不默认开 TSR、不搞注入/拆包拿 MV。
+
+## 第二十轮（r20）：overlay 层参与 120Hz 帧率投票
+
+r19 实测结论（`docs/INVESTIGATION_FG_NOT_VISIBLE_60HZ_R19.md`）：插帧链路已通（`fg_calls≈fg_present≈frames`，flow 3.4 ms、fg_pass ~10.5 ms、fps 48–52），但**屏幕停在 60 Hz**——抖音自己 `Surface.setFrameRate(60)`，`mFrameRateOverrides=[{uid=10334 frameRateHz=60}]`、SF `activeMode=60Hz`。开评论区抖音自己投 120，屏才上 120。已确认与模块无关（禁用模块后信息流依旧 60）。
+
+### 改了什么（`CfssRt.java`，仅 vote，不动渲染）
+
+1. **新增参数 `--overlay-fps <hz>`（默认 120，0 = 不投票）**，模块侧 `CFSS_OVERLAY_FPS` 透传。
+2. 新建 overlay 的 `SurfaceControl` 后，在**同一个 Transaction**（show/setLayer/setPosition/setInputWindowInfo 之后、`apply()` 之前）投票 120 Hz：
+   - 首选 `Transaction.setFrameRate(SurfaceControl, float, int compatibility, int strategy)`（hidden，反射），按 `(compat, strategy)` = `(0,0)→(0,1)→(1,0)→(1,1)` 依次尝试（`0` = `FRAME_RATE_COMPATIBILITY_DEFAULT`，strategy `0` = `ONLY_IF_SEAMLESS`、`1` = `ALWAYS`）；
+   - 回退到公开 API `Surface.setFrameRate(float,int,int)`（API 30+，compat 0 / strategy 1），再回退 2 参重载（API 24+）；
+   - 日志：`overlay setFrameRate 120 ok (Transaction compat=.. strategy=..)` 或 `... NOT applied (no usable API)`。
+3. `nativeInit` 成功后**再投一次**（`reassertOverlayFrameRate`，部分 ROM 会丢弃 apply 之前的 frame-rate 投票），日志会再出现一行 `setFrameRate 120 ok`。
+4. 启动日志新增 `overlay_fps=120`；`stats` 不变。
+
+### 设备侧验收
+
+```sh
+M=/data/adb/modules/cfss_universal/backends/qcom_npu
+# 抖音信息流前台，cfss_rt 开（--fg on，overlay 档）
+grep -E "overlay setFrameRate|overlay_fps=" $M/../../data/log/cfss_rt.log | tail -4
+#   期望：overlay setFrameRate 120 ok (Transaction compat=0 strategy=..)  ×2 行
+dumpsys display | grep -o 'mFrameRateOverrides=\[[^]]*\]'      # 期望不再只有 60，或为空
+dumpsys SurfaceFlinger | grep -o 'activeMode={id=[0-9]*, [^}]*vsyncRate=[0-9.]* Hz' | head -1   # 期望 120
+dumpsys SurfaceFlinger --latency | head -1 | awk '{print 1e9/$1 " Hz"}'
+```
+
+- **若上到 120**：确认观感（信息流 30 fps 源 → 插帧 60/120 是否可见改善），并把 `--overlay-fps 0` 作为省电档记录在案。
+- **若仍 60**：说明该 ROM 的 `APP_REQUEST` 合并以 app 投票为准（或 HyperOS 的 per-app 刷新率白名单优先）。此时回退 `--overlay-fps 0`，改走「用户设置」路径（HyperOS 应用刷新率白名单 / 开发者选项强制 120 / `cmd display set-user-preferred-display-mode`），README 保留此限制说明。
+- 副作用检查：投票 120 会拉动整屏刷新率（含桌面/其它应用），**功耗会升**；若只想在游戏里用，建议由模块按包名开关 `CFSS_OVERLAY_FPS`。
+
+### 产物
+
+- `cfss_rt.jar` 18 367 B（md5 `50e02060ed180d678138526e6c0823bb`）
+- `libcfss_rt.so` 未变（56 816 B，md5 `555de2256d6b710aeb13059f46c0dfca`）——本轮只改 Java 侧
+- `rt_ctl.sh` 新增 `CFSS_OVERLAY_FPS` 透传；版本仍 `v0.0.6`；SR/flow 结构未动
