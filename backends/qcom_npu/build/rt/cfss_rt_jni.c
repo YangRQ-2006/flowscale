@@ -316,48 +316,6 @@ static const char* FRAG_AA_LOW =
   "  oColor = vec4(mix(c, acc, wgt), 1.0);\n"
   "}\n";
 
-/* ---- round 18: frame generation (mid-frame synthesis) ----
- * mid(x,y) = 0.5*prev(x + 0.5*d) + 0.5*cur(x - 0.5*d), d = flow (LR px) scaled to output px.
- * Same math as cfss_gpu warp_blend.frag (GPU mid-frame synth) but on full-res output textures.
- * HUD mask regions are copied straight from cur (no warp -> no ghosting on UI). */
-static const char* FRAG_FG =
-  "#version 300 es\n"
-  "precision highp float;\n"
-  "uniform sampler2D uFgPrev;\n"
-  "uniform sampler2D uFgCur;\n"
-  "uniform sampler2D uFgFlow;\n"
-  "uniform vec2  uFgSize;\n"
-  "uniform vec2  uFgFlowSize;\n"
-  "uniform float uFgMaxFlow;\n"
-  "uniform vec4  uHud[16];\n"
-  "uniform int   uHudCount;\n"
-  "in  vec2 vUv;\n"
-  "out vec4 oColor;\n"
-  "void main() {\n"
-  "  vec3 cur = texture(uFgCur, vUv).rgb;\n"
-  "  if (uHudCount > 0) {\n"
-  "    vec2 huv = vec2(vUv.x, 1.0 - vUv.y);\n"
-  "    for (int i = 0; i < 16; i++) {\n"
-  "      if (i >= uHudCount) break;\n"
-  "      vec4 r = uHud[i];\n"
-  "      if (huv.x >= r.x && huv.x <= r.z && huv.y >= r.y && huv.y <= r.w) { oColor = vec4(cur, 1.0); return; }\n"
-  "    }\n"
-  "  }\n"
-  "  vec2 f = texture(uFgFlow, vUv).rg;\n"
-  "  vec2 d = f * uFgSize / uFgFlowSize;\n"
-  "  float dl = length(d);\n"
-  "  if (dl > uFgMaxFlow) d *= uFgMaxFlow / max(dl, 1e-6);\n"
-  "  vec2 off = 0.5 * d / uFgSize;\n"
-  "  vec2 puv = clamp(vUv + off, 0.0, 1.0);\n"
-  "  vec2 cuv = clamp(vUv - off, 0.0, 1.0);\n"
-  "  vec3 a = texture(uFgPrev, puv).rgb;\n"
-  "  vec3 b = texture(uFgCur,  cuv).rgb;\n"
-  "  vec3 mid = mix(b, a, 0.5);\n"
-  "  vec3 mn = min(a, b), mx = max(a, b);\n"
-  "  mid = clamp(mid, mn - vec3(0.02), mx + vec3(0.02));\n"
-  "  oColor = vec4(clamp(mid, 0.0, 1.0), 1.0);\n"
-  "}\n";
-
 static const char* FRAG_AA_EDGE =
   "#version 300 es\n"
   "precision highp float;\n"
@@ -440,6 +398,48 @@ static const char* FRAG_AA_BLEND =
   "  oColor = vec4(mix(c, acc, strength * 0.85), 1.0);\n"
   "}\n";
 
+/* ---- round 18: frame generation (mid-frame synthesis).
+ * mid(x,y) = 0.5*prev(x + 0.5*d) + 0.5*cur(x - 0.5*d), d = flow (low-res px) upsampled to output px,
+ * clamped to |d| <= uMaxFlow; same math as cfss_gpu/shaders/warp_blend.frag.
+ * HUD regions pass cur through untouched (no warp -> no UI ghosting). */
+static const char* FRAG_FG =
+  "#version 300 es\n"
+  "precision highp float;\n"
+  "uniform sampler2D uPrev;\n"
+  "uniform sampler2D uNext;\n"
+  "uniform sampler2D uFlow;\n"
+  "uniform vec2  uSize;\n"
+  "uniform vec2  uFlowSize;\n"
+  "uniform float uMaxFlow;\n"
+  "uniform vec4  uHud[16];\n"
+  "uniform int   uHudCount;\n"
+  "in  vec2 vUv;\n"
+  "out vec4 oColor;\n"
+  "void main() {\n"
+  "  vec3 cur = texture(uNext, vUv).rgb;\n"
+  "  if (uHudCount > 0) {\n"
+  "    vec2 huv = vec2(vUv.x, 1.0 - vUv.y);\n"
+  "    for (int i = 0; i < 16; i++) {\n"
+  "      if (i >= uHudCount) break;\n"
+  "      vec4 r = uHud[i];\n"
+  "      if (huv.x >= r.x && huv.x <= r.z && huv.y >= r.y && huv.y <= r.w) { oColor = vec4(cur, 1.0); return; }\n"
+  "    }\n"
+  "  }\n"
+  "  vec2 f = texture(uFlow, vUv).rg;\n"
+  "  vec2 d = f * uSize / uFlowSize;\n"
+  "  float dl = length(d);\n"
+  "  if (dl > uMaxFlow) d *= uMaxFlow / max(dl, 1e-6);\n"
+  "  vec2 off = 0.5 * d / uSize;\n"
+  "  vec3 a = texture(uPrev, vUv + off).rgb;\n"
+  "  vec3 b = texture(uNext, vUv - off).rgb;\n"
+  "  vec3 mid = 0.5 * a + 0.5 * b;\n"
+  "  vec3 c2 = texture(uNext, vUv + off).rgb;\n"
+  "  vec3 mn = min(min(cur, a), min(b, c2));\n"
+  "  vec3 mx = max(max(cur, a), max(b, c2));\n"
+  "  mid = clamp(mid, mn - 0.02, mx + 0.02);\n"
+  "  oColor = vec4(clamp(mid, 0.0, 1.0), 1.0);\n"
+  "}\n";
+
 static int g_tsr_mode = 0;
 static float g_tsr_tau = 0.030f, g_tsr_amax = 0.5f, g_tsr_detail = 0.5f;
 static GLuint g_progTSR = 0, g_tsrTex[2] = {0,0}, g_tsrVar[2] = {0,0}, g_tsrFbo[2] = {0,0};
@@ -503,15 +503,13 @@ static GLint g_uAA_Src = -1, g_uAA_Texel = -1, g_uAA_Edge = -1, g_uAA_Hud = -1, 
 static GLint g_uAE_Src = -1, g_uAE_Texel = -1, g_uAE_Edge = -1, g_uAE_Hud = -1, g_uAE_HudN = -1;
 static GLint g_uAB_Src = -1, g_uAB_EdgeTex = -1, g_uAB_Texel = -1, g_uAB_Edge = -1, g_uAB_Hud = -1, g_uAB_HudN = -1;
 static double g_aa_us_sum = 0.0; static int g_aa_calls = 0;
-/* round 18: frame generation (mid-frame synthesis, "--fg on|off") */
+/* round 18: frame generation (mid-frame synthesis) */
 static int g_fg_mode = 0;
 static float g_fg_maxflow = 64.0f;
-static GLuint g_progFG = 0, g_fgCurFbo = 0;
-static GLuint g_fgTexPrev = 0, g_fgTexCur = 0, g_fgFbo = 0, g_fgTexMid = 0;
-static GLint g_uFgPrev = -1, g_uFgCur = -1, g_uFgFlow = -1, g_uFgSize = -1, g_uFgFlowSize = -1;
-static GLint g_uFgMaxFlow = -1, g_uFgHud = -1, g_uFgHudN = -1;
+static GLuint g_progFG = 0, g_fgTexPrev = 0, g_fgTexCur = 0, g_fgTexMid = 0, g_fgFbo = 0, g_fgCurFbo = 0;
+static GLint g_uFgPrev = -1, g_uFgNext = -1, g_uFgFlow = -1, g_uFgSize = -1, g_uFgFlowSize = -1, g_uFgMaxFlow = -1, g_uFgHud = -1, g_uFgHudN = -1;
 static int g_fg_have_prev = 0;
-static double g_fg_us_sum = 0.0; static int g_fg_calls = 0, g_fg_fail = 0;
+static double g_fg_us_sum = 0.0; static int g_fg_calls = 0; static int g_fg_fail = 0;
 
 
 static GLuint compile(GLenum type, const char* src) {
@@ -796,45 +794,77 @@ static int init_gl(void) {
   }
 
   if (g_fg_mode) {
-    GLint f1 = -1, f2 = -1;
-    g_progFG = link_prog(FRAG_FG, &f1, &f2);
+    GLint d1 = -1, d2 = -1;
+    g_progFG = link_prog(FRAG_FG, &d1, &d2);
     if (!g_progFG) { LOGI("fg: program failed"); return -6; }
-    g_uFgPrev = glGetUniformLocation(g_progFG, "uFgPrev");
-    g_uFgCur  = glGetUniformLocation(g_progFG, "uFgCur");
-    g_uFgFlow = glGetUniformLocation(g_progFG, "uFgFlow");
-    g_uFgSize = glGetUniformLocation(g_progFG, "uFgSize");
-    g_uFgFlowSize = glGetUniformLocation(g_progFG, "uFgFlowSize");
-    g_uFgMaxFlow = glGetUniformLocation(g_progFG, "uFgMaxFlow");
-    g_uFgHud  = glGetUniformLocation(g_progFG, "uHud[0]");
+    g_uFgPrev     = glGetUniformLocation(g_progFG, "uPrev");
+    g_uFgNext     = glGetUniformLocation(g_progFG, "uNext");
+    g_uFgFlow     = glGetUniformLocation(g_progFG, "uFlow");
+    g_uFgSize     = glGetUniformLocation(g_progFG, "uSize");
+    g_uFgFlowSize = glGetUniformLocation(g_progFG, "uFlowSize");
+    g_uFgMaxFlow  = glGetUniformLocation(g_progFG, "uMaxFlow");
+    g_uFgHud      = glGetUniformLocation(g_progFG, "uHud[0]");
     if (g_uFgHud < 0) g_uFgHud = glGetUniformLocation(g_progFG, "uHud");
-    g_uFgHudN = glGetUniformLocation(g_progFG, "uHudCount");
-    LOGI("fg uniforms: uFgPrev=%d uFgCur=%d uFgFlow=%d uFgSize=%d uFgFlowSize=%d uFgMaxFlow=%d uHud=%d uHudN=%d",
-         g_uFgPrev, g_uFgCur, g_uFgFlow, g_uFgSize, g_uFgFlowSize, g_uFgMaxFlow, g_uFgHud, g_uFgHudN);
-    if (g_uFgPrev < 0 || g_uFgCur < 0 || g_uFgFlow < 0 || g_uFgSize < 0 || g_uFgFlowSize < 0) {
-      LOGI("fg: MISSING uniform"); return -6;
+    g_uFgHudN     = glGetUniformLocation(g_progFG, "uHudCount");
+    LOGI("fg uniforms: uPrev=%d uNext=%d uFlow=%d uSize=%d uFlowSize=%d uMaxFlow=%d uHud=%d uHudN=%d",
+         g_uFgPrev, g_uFgNext, g_uFgFlow, g_uFgSize, g_uFgFlowSize, g_uFgMaxFlow, g_uFgHud, g_uFgHudN);
+    if (g_uFgPrev < 0 || g_uFgNext < 0 || g_uFgFlow < 0 || g_uFgSize < 0 || g_uFgFlowSize < 0 || g_uFgMaxFlow < 0) {
+      LOGI("fg: MISSING uniform location(s) -> abort init");
+      return -6;
     }
-    glGenTextures(1, &g_fgTexPrev); glBindTexture(GL_TEXTURE_2D, g_fgTexPrev);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_w, g_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-    glGenTextures(1, &g_fgTexCur); glBindTexture(GL_TEXTURE_2D, g_fgTexCur);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_w, g_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-    glGenTextures(1, &g_fgTexMid); glBindTexture(GL_TEXTURE_2D, g_fgTexMid);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_w, g_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-    glGenFramebuffers(1, &g_fgFbo); glBindFramebuffer(GL_FRAMEBUFFER, g_fgFbo);
+    GLuint t[3] = {0,0,0};
+    glGenTextures(3, t);
+    g_fgTexPrev = t[0]; g_fgTexCur = t[1]; g_fgTexMid = t[2];
+    for (int i = 0; i < 3; i++) {
+      glBindTexture(GL_TEXTURE_2D, t[i]);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, g_w, g_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    }
+    glGenFramebuffers(1, &g_fgFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_fgFbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_fgTexMid, 0);
-    GLenum stf = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (stf != GL_FRAMEBUFFER_COMPLETE) { LOGI("fg FBO incomplete 0x%x", stf); glBindFramebuffer(GL_FRAMEBUFFER, 0); return -6; }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glGenFramebuffers(1, &g_fgCurFbo); glBindFramebuffer(GL_FRAMEBUFFER, g_fgCurFbo);
+    st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (st != GL_FRAMEBUFFER_COMPLETE) { LOGI("fg Mid FBO incomplete 0x%x", st); glBindFramebuffer(GL_FRAMEBUFFER, 0); return -6; }
+    glGenFramebuffers(1, &g_fgCurFbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_fgCurFbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_fgTexCur, 0);
-    stf = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (stf != GL_FRAMEBUFFER_COMPLETE) { LOGI("fg cur FBO incomplete 0x%x", stf); glBindFramebuffer(GL_FRAMEBUFFER, 0); return -6; }
+    st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (st != GL_FRAMEBUFFER_COMPLETE) { LOGI("fg Cur FBO incomplete 0x%x", st); glBindFramebuffer(GL_FRAMEBUFFER, 0); return -6; }
+    /* fg depends on the NPU flow path: make sure the flow texture + 256x128 lr buffers exist even when TSR is off */
+    if (!g_flowTex) {
+      glGenTextures(1, &g_flowTex);
+      glBindTexture(GL_TEXTURE_2D, g_flowTex);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RG16F, FLOW_FW, FLOW_FH, 0, GL_RG, GL_FLOAT, NULL);
+    }
+    if (!g_lrFbo) {
+      glGenTextures(1, &g_lrTex);
+      glBindTexture(GL_TEXTURE_2D, g_lrTex);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, FLOW_FW, FLOW_FH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+      glGenFramebuffers(1, &g_lrFbo);
+      glBindFramebuffer(GL_FRAMEBUFFER, g_lrFbo);
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_lrTex, 0);
+      st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+      if (st != GL_FRAMEBUFFER_COMPLETE) { LOGI("fg lr FBO incomplete 0x%x", st); glBindFramebuffer(GL_FRAMEBUFFER, 0); return -6; }
+    }
+    if (!g_lr_prev || !g_lr_cur || !g_flow_data || !g_lr_bytes) {
+      if (!g_lr_prev)   g_lr_prev   = (float*)calloc((size_t)FLOW_FW * FLOW_FH * 3u, sizeof(float));
+      if (!g_lr_cur)    g_lr_cur    = (float*)calloc((size_t)FLOW_FW * FLOW_FH * 3u, sizeof(float));
+      if (!g_flow_data) g_flow_data = (float*)calloc((size_t)FLOW_FW * FLOW_FH * 2u, sizeof(float));
+      if (!g_lr_bytes)  g_lr_bytes  = (unsigned char*)calloc((size_t)FLOW_FW * FLOW_FH * 4u, 1);
+      if (!g_lr_prev || !g_lr_cur || !g_flow_data || !g_lr_bytes) { LOGI("fg: OOM buffers"); return -6; }
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    LOGI("fg pass ready: mode=mid res=%dx%d maxflow=%.0f flow=%dx%d npu=%s", g_w, g_h, g_fg_maxflow, FLOW_FW, FLOW_FH, g_npu_fd >= 0 ? "connected" : "OFF (zero flow)");
+    LOGI("fg pass ready: mode=mid res=%dx%d maxflow=%.1f flow=%dx%d npu=%s", g_w, g_h, g_fg_maxflow,
+         FLOW_FW, FLOW_FH, g_npu_fd >= 0 ? "connected" : "OFF");
   }
   return 0;
 }
@@ -878,7 +908,8 @@ JNIEXPORT jint JNICALL Java_CfssRt_nativeInit(JNIEnv* env, jclass clazz, jobject
                                               jint srMode, jint srQuality, jfloat srSharp, jfloat srLo, jfloat srHi,
                                               jfloat srDown, jint swapInterval,
                                               jint tsrMode, jfloat tsrTau, jfloat tsrAmax, jfloat tsrDetail,
-                                              jfloatArray hudRects, jint hudN, jint aaMode, jfloat aaEdge, jint fgMode, jfloat fgMaxFlow) {
+                                              jfloatArray hudRects, jint hudN, jint aaMode, jfloat aaEdge,
+                                              jint fgMode, jfloat fgMaxFlow) {
   (void)clazz; (void)mode;
   g_w = w; g_h = h; g_flip = flip; g_dump_frame = dumpFrame;
   g_aa_mode = aaMode; g_aa_edge = (aaEdge > 0.001f) ? aaEdge : 0.10f;
@@ -1142,10 +1173,7 @@ JNIEXPORT jint JNICALL Java_CfssRt_nativeGetFlowStats(JNIEnv* env, jclass clazz,
   return 0;
 }
 
-/* ---- round 18: frame generation helpers ---------------------------------------- */
-/* g_fgCurFbo wraps g_fgTexCur (the final output of THIS frame, copied from out_fbo). */
-
-/* copy the frame final output (out_fbo / out_tex) -> g_fgTexCur (via prog2D) */
+/* ---- round 18: frame generation helpers ---- */
 static void fg_copy_to_cur(GLuint out_tex) {
   glBindFramebuffer(GL_FRAMEBUFFER, g_fgCurFbo);
   glViewport(0, 0, g_w, g_h);
@@ -1158,20 +1186,21 @@ static void fg_copy_to_cur(GLuint out_tex) {
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
   glBindVertexArray(0);
   glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, 0);
-  glFinish();
+  GLenum e = glGetError();
+  if (e != GL_NO_ERROR) { if (g_fg_fail++ < 3) LOGI("fg copy_to_cur glError 0x%x", e); }
 }
 
-/* grab a low-res (FLOW_FW x FLOW_FH) copy of g_fgTexCur into g_lr_cur */
+/* blit g_fgCurFbo -> 256x128 g_lrFbo, readPixels -> g_lr_cur (same as tsr_grab_lowres but from the fg cur tex) */
 static int fg_grab_lowres_from_cur(void) {
   glBindFramebuffer(GL_READ_FRAMEBUFFER, g_fgCurFbo);
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_lrFbo);
   glBlitFramebuffer(0, 0, g_w, g_h, 0, 0, FLOW_FW, FLOW_FH, GL_COLOR_BUFFER_BIT, GL_LINEAR);
   GLenum e = glGetError();
-  if (e != GL_NO_ERROR) { if (g_flow_fail++ < 3) LOGI("fg grab blit glError 0x%x", e); return -1; }
+  if (e != GL_NO_ERROR) { if (g_fg_fail++ < 3) LOGI("fg grab blit glError 0x%x", e); return -1; }
   glBindFramebuffer(GL_FRAMEBUFFER, g_lrFbo);
   glReadPixels(0, 0, FLOW_FW, FLOW_FH, GL_RGBA, GL_UNSIGNED_BYTE, g_lr_bytes);
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
-  if (glGetError() != GL_NO_ERROR) { if (g_flow_fail++ < 3) LOGI("fg grab readPixels error"); return -2; }
+  if (glGetError() != GL_NO_ERROR) { if (g_fg_fail++ < 3) LOGI("fg grab readPixels error"); return -2; }
   int n = FLOW_FW * FLOW_FH;
   for (int i = 0; i < n; i++) {
     g_lr_cur[i * 3 + 0] = (float)g_lr_bytes[i * 4 + 0] * (1.0f / 255.0f);
@@ -1181,16 +1210,15 @@ static int fg_grab_lowres_from_cur(void) {
   return 0;
 }
 
-/* render the mid frame: mid = warp(prev, cur, flow) into g_fgFbo (texture g_fgTexMid) */
-static int fg_render_mid(void) {
+static void fg_render_mid(void) {
   glBindFramebuffer(GL_FRAMEBUFFER, g_fgFbo);
   glViewport(0, 0, g_w, g_h);
   glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_SCISSOR_TEST);
   glUseProgram(g_progFG);
-  glUniform1i(g_uFgPrev, 0); glUniform1i(g_uFgCur, 1); glUniform1i(g_uFgFlow, 2);
+  glUniform1i(g_uFgPrev, 0); glUniform1i(g_uFgNext, 1); glUniform1i(g_uFgFlow, 2);
   glUniform2f(g_uFgSize, (float)g_w, (float)g_h);
   glUniform2f(g_uFgFlowSize, (float)FLOW_FW, (float)FLOW_FH);
-  if (g_uFgMaxFlow >= 0) glUniform1f(g_uFgMaxFlow, g_fg_maxflow);
+  glUniform1f(g_uFgMaxFlow, g_fg_maxflow);
   if (g_uFgHudN >= 0) glUniform1i(g_uFgHudN, g_hud_n);
   if (g_hud_n > 0 && g_uFgHud >= 0) glUniform4fv(g_uFgHud, g_hud_n, g_hud);
   glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, g_flowTex);
@@ -1204,13 +1232,12 @@ static int fg_render_mid(void) {
   glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, 0);
   glFinish();
   GLenum e = glGetError();
-  if (e != GL_NO_ERROR) { g_fg_fail++; if (g_fg_fail <= 3) LOGI("fg mid pass glError 0x%x", e); return -1; }
-  return 0;
+  if (e != GL_NO_ERROR) { if (g_fg_fail++ < 3) LOGI("fg render_mid glError 0x%x", e); }
 }
 
-/* present g_fgTexMid (mid frame) to the overlay window (swap path) - returns 1 if presented */
+/* present the synthesized mid frame on the overlay window (swap path only) */
 static int fg_present_mid(void) {
-  if (!(g_have_win && (g_present == 0 || g_present == 1) && g_use_win)) return 0;   /* swap path (auto or swap) can present a 2nd frame */
+  if (!(g_use_win && g_present != 2 && g_winsurf != EGL_NO_SURFACE)) return 0;
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   glViewport(0, 0, g_w, g_h);
   glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_SCISSOR_TEST);
@@ -1222,11 +1249,15 @@ static int fg_present_mid(void) {
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
   glBindVertexArray(0);
   glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, 0);
+  glFinish();
   clear_egl_err();
-  if (!eglSwapBuffers(g_dpy, g_winsurf)) { g_fg_fail++; if (g_fg_fail <= 3) LOGI("fg present mid eglSwapBuffers 0x%x", eglGetError()); return 0; }
+  if (!eglSwapBuffers(g_dpy, g_winsurf)) {
+    EGLint ee = eglGetError();
+    if (g_fail_swap++ < 3) LOGI("fg mid eglSwapBuffers failed 0x%x", ee);
+    return -1;
+  }
   return 1;
 }
-
 
 JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobject hbObj, jlong ptsNs, jint idx) {
   (void)clazz; (void)ptsNs;
@@ -1255,7 +1286,8 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
    * (eglSwapInterval(0)).  Lock-present / offscreen keep FBO targets for dump + readback. */
   int win_direct = (g_use_win && g_present != 2);
   int aa_on = (g_aa_mode != 0);
-  int direct_win = win_direct && !g_tsr_mode && !aa_on && !g_fg_mode;
+  int fg_on = (g_fg_mode != 0);
+  int direct_win = win_direct && !g_tsr_mode && !aa_on && !fg_on;
   GLuint draw_fbo = (!g_sr_mode && direct_win) ? 0 : g_fbo;
 
   /* ---- draw source -> FBO (g_coltex) or directly to window 0 ---- */
@@ -1362,7 +1394,7 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
     g_tsrgpu_us_sum += now_us() - t_gpu0; g_tsrgpu_calls++;
     /* copy tsrTex[cur] -> final output target (0 if window surface is current, else g_fbo) */
     double t_copy0 = now_us();
-    out_fbo = (win_direct && !aa_on && !g_fg_mode) ? 0 : g_fbo;
+    out_fbo = (win_direct && !aa_on && !fg_on) ? 0 : g_fbo;
     glBindFramebuffer(GL_FRAMEBUFFER, out_fbo);
     glViewport(0, 0, g_w, g_h);
     glUseProgram(g_prog2D);
@@ -1384,7 +1416,7 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
   if (aa_on) {
     double t_aa0 = now_us();
     GLuint src_tex = (out_fbo == (GLuint)g_fbo2) ? g_coltex2 : g_coltex;
-    GLuint final_out = (win_direct && !g_fg_mode) ? 0 : g_fbo;
+    GLuint final_out = (win_direct && !fg_on) ? 0 : g_fbo;
     GLuint aa_dst = final_out;
     int aa_copy = 0;
     if (aa_dst == (GLuint)g_fbo && src_tex == g_coltex) { aa_dst = g_aaFboA; aa_copy = 1; }
@@ -1452,32 +1484,36 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
     g_aa_us_sum += now_us() - t_aa0; g_aa_calls++;
   }
 
-  /* ---- round 18: frame generation (mid-frame synthesis) ----
-   * After the final output (out_fbo) is ready: copy it to g_fgTexCur, grab low-res + NPU flow,
-   * render warp(prev, cur, flow) -> g_fgTexMid and present the mid frame first (swap path),
-   * then the normal path below presents the current frame. So each source frame shows two
-   * output frames: mid then cur -> perceived fps ~2x. */
-  int fg_presented_mid = 0;
-  if (g_fg_mode) {
+  /* ---- round 18: frame generation (mid-frame synthesis via NPU flow prev->cur) ---- */
+  if (fg_on) {
     double t_fg0 = now_us();
-    GLuint out_tex = (out_fbo == (GLuint)g_fbo2) ? g_coltex2 : g_coltex;
-    fg_copy_to_cur(out_tex);
+    GLuint fg_src_tex = (out_fbo == (GLuint)g_fbo2) ? g_coltex2 : g_coltex;
+    fg_copy_to_cur(fg_src_tex);
     if (g_fg_have_prev) {
-      int grab = fg_grab_lowres_from_cur();
-      int useflow = 0;
-      if (grab == 0) useflow = tsr_run_flow();
-      if (useflow && fg_render_mid() == 0) {
-        if (fg_present_mid()) fg_presented_mid = 1;
+      int got = fg_grab_lowres_from_cur();
+      if (got == 0) got = tsr_run_flow();
+      else g_lr_have_prev = 0;
+      if (got) {
+        fg_render_mid();
+        if (win_direct) fg_present_mid();
+        /* swap prev <-> cur and rebind g_fgCurFbo to the new cur texture */
+        GLuint tmp = g_fgTexPrev; g_fgTexPrev = g_fgTexCur; g_fgTexCur = tmp;
+        glBindFramebuffer(GL_FRAMEBUFFER, g_fgCurFbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_fgTexCur, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      } else if (g_fg_fail++ < 3) {
+        LOGI("fg: flow unavailable -> mid frame skipped (frame %d)", idx);
+      }
+    } else {
+      /* first frame: just seed g_lr_prev with the current low-res frame */
+      if (fg_grab_lowres_from_cur() == 0) {
+        memcpy(g_lr_prev, g_lr_cur, (size_t)FLOW_FW * FLOW_FH * 3u * sizeof(float));
+        g_lr_have_prev = 1;
       }
     }
-    /* stash cur -> prev for next frame (swap textures) */
-    GLuint tmp = g_fgTexPrev; g_fgTexPrev = g_fgTexCur; g_fgTexCur = tmp;
-    /* keep FBOs pointing at the swapped textures */
-    glBindFramebuffer(GL_FRAMEBUFFER, g_fgCurFbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_fgTexCur, 0);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
     g_fg_have_prev = 1;
     g_fg_us_sum += now_us() - t_fg0; g_fg_calls++;
+    out_fbo = (win_direct && out_fbo == (GLuint)g_fbo2) ? g_fbo2 : g_fbo;
   }
 
   /* ---- dump from the output FBO (works in every present mode) ---- */
@@ -1508,15 +1544,16 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
       }
     }
   } else if (win_direct && out_fbo != 0) {
-    /* r18: fg/aa forced the final pass into a texture FBO -> draw it into the window default FB and swap */
-    GLuint tex = (out_fbo == (GLuint)g_fbo2) ? g_coltex2 : g_coltex;
+    /* round 18: fg (or any mode that keeps the final frame in an FBO while a window is current):
+     * draw the final texture to the window default FB and swap. */
+    GLuint ptex = (out_fbo == (GLuint)g_fbo2) ? g_coltex2 : g_coltex;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glViewport(0, 0, g_w, g_h);
     glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_SCISSOR_TEST);
     glUseProgram(g_prog2D);
     glUniform1i(g_uTex2D, 0);
     glUniform1f(g_uFlip2D, 0.0f);
-    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, tex);
+    glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, ptex);
     glBindVertexArray(g_vao);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glBindVertexArray(0);
@@ -1524,7 +1561,7 @@ JNIEXPORT jlong JNICALL Java_CfssRt_nativeFrame(JNIEnv* env, jclass clazz, jobje
     clear_egl_err();
     if (!eglSwapBuffers(g_dpy, g_winsurf)) {
       EGLint ee = eglGetError();
-      if (g_fail_swap++ < 3) LOGI("eglSwapBuffers(out_fbo=%u) failed 0x%x (frame %d)", out_fbo, ee, idx);
+      if (g_fail_swap++ < 3) LOGI("eglSwapBuffers (fbo->window) failed 0x%x (frame %d)", ee, idx);
       if (g_present == 0 && !g_swap_switched) {
         g_swap_switched = 1; g_present = 2;
         LOGI("present: eglSwapBuffers failed -> switching to ANativeWindow_lock/unlockAndPost");
@@ -1577,6 +1614,7 @@ JNIEXPORT jdouble JNICALL Java_CfssRt_nativeGetFgMs(JNIEnv* env, jclass clazz) {
   (void)env; (void)clazz;
   return g_fg_calls > 0 ? (g_fg_us_sum / (double)g_fg_calls) / 1000.0 : 0.0;
 }
+
 JNIEXPORT jlong JNICALL Java_CfssRt_nativeGetFgCalls(JNIEnv* env, jclass clazz) {
   (void)env; (void)clazz;
   return (jlong)g_fg_calls;
@@ -1595,14 +1633,17 @@ JNIEXPORT void JNICALL Java_CfssRt_nativeClose(JNIEnv* env, jclass clazz) {
     if (g_prog2D) glDeleteProgram(g_prog2D);
     if (g_progSR) glDeleteProgram(g_progSR);
     if (g_progAALow) glDeleteProgram(g_progAALow);
+    if (g_progAAEdge) glDeleteProgram(g_progAAEdge);
+    if (g_progAABlend) glDeleteProgram(g_progAABlend);
     if (g_progFG) glDeleteProgram(g_progFG);
     if (g_fgTexPrev) glDeleteTextures(1, &g_fgTexPrev);
     if (g_fgTexCur) glDeleteTextures(1, &g_fgTexCur);
     if (g_fgTexMid) glDeleteTextures(1, &g_fgTexMid);
     if (g_fgFbo) glDeleteFramebuffers(1, &g_fgFbo);
     if (g_fgCurFbo) glDeleteFramebuffers(1, &g_fgCurFbo);
-    if (g_progAAEdge) glDeleteProgram(g_progAAEdge);
-    if (g_progAABlend) glDeleteProgram(g_progAABlend);
+    if (g_flowTex) glDeleteTextures(1, &g_flowTex);
+    if (g_lrTex) glDeleteTextures(1, &g_lrTex);
+    if (g_lrFbo) glDeleteFramebuffers(1, &g_lrFbo);
     if (g_aaTexA) glDeleteTextures(1, &g_aaTexA);
     if (g_aaFboA) glDeleteFramebuffers(1, &g_aaFboA);
     if (g_aaTexE) glDeleteTextures(1, &g_aaTexE);

@@ -1,10 +1,12 @@
-#!/bin/sh
-# Build gen_seq8 (arm64-v8a) - synthetic 8-frame translation sequence + HR truth.
-set -e
-NDK=${ANDROID_NDK:-/home/user/Doubao/chats/38459869272848130/toolchain/android-ndk-r27b}
-CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang
-OUT=${1:-build-arm64}
-mkdir -p "$OUT"
-"$CC" -O2 -std=gnu11 gen_seq8.c -o "$OUT/gen_seq8" -lm
-"$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" "$OUT/gen_seq8" || true
-ls -l "$OUT/gen_seq8"
+{
+  "_comment": "抖音信息流/全屏 UI 保护掩码（归一化 0-1）。使用 tools/collect_game.sh com.ss.android.ugc.aweme 截图后校准。static=true 为常驻系统/导航区域，dynamic=true 为每条视频变化的文案、按钮、字幕、进度条等。",
+  "screen": {"reference": "portrait", "width": 1220, "height": 2656},
+  "regions": [
+    {"name": "top_tabs", "x1": 0.0, "y1": 0.0, "x2": 1.0, "y2": 0.14, "static": true, "enabled": true, "note": "顶部状态栏/推荐关注导航/搜索"},
+    {"name": "right_actions", "x1": 0.80, "y1": 0.42, "x2": 1.0, "y2": 0.92, "static": false, "dynamic": true, "enabled": true, "note": "右侧头像/点赞/评论/收藏/分享按钮"},
+    {"name": "bottom_caption", "x1": 0.0, "y1": 0.76, "x2": 0.80, "y2": 0.98, "static": false, "dynamic": true, "enabled": true, "note": "底部账号名/文案/音乐/评论输入"},
+    {"name": "bottom_nav", "x1": 0.0, "y1": 0.92, "x2": 1.0, "y2": 1.0, "static": true, "enabled": true, "note": "底部导航栏/系统手势区"},
+    {"name": "subtitle_area", "x1": 0.08, "y1": 0.74, "x2": 0.92, "y2": 0.88, "static": false, "dynamic": true, "enabled": true, "note": "视频内嵌字幕区"},
+    {"name": "center_text", "x1": 0.10, "y1": 0.30, "x2": 0.90, "y2": 0.70, "static": false, "dynamic": true, "enabled": false, "note": "部分视频的居中花字/贴纸，可按需开启"}
+  ]
+}

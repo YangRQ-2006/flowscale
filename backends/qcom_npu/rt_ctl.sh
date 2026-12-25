@@ -12,15 +12,8 @@ case "${1:-}" in
   start)
     shift
     if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then echo "already running pid=$(cat $PIDF)"; exit 0; fi
-    # ⚠️ cfss_rt 的 --seconds 默认 10 秒后自动退出（devel 调试用）。常驻运行必须显式给一个长时长，
-    #    否则增强只生效 10 秒就没了。CFSS_RT_SECONDS 可覆盖（测试时给 8 之类）。
     ARGS="--stats-file $LOG_DIR/cfss_rt_stats.txt --seconds ${CFSS_RT_SECONDS:-86400}"
     case "${CFSS_FEATURE_SUPERRES:-0}" in 1|true|on) ARGS="$ARGS --sr lite";; esac
-    # round 18: frame generation (mid-frame synthesis) when the plugin's FEATURE_FRAMEGEN=1
-    # CFSS_FG=off 可在全局配置里强制关掉（默认跟插件走）。CFSS_FG_MAXFLOW 默认 64。
-    if [ "${CFSS_FEATURE_FRAMEGEN:-0}" = "1" ] && [ "${CFSS_FG:-on}" != "off" ]; then
-      ARGS="$ARGS --fg on --fg-maxflow ${CFSS_FG_MAXFLOW:-64}"
-    fi
     HUD="${CFSS_HUD_MASKS:-}"
     if [ -n "$HUD" ] && [ -f "$HUD" ]; then ARGS="$ARGS --hud-masks $HUD"; fi
     # round 17: optional SMAA post AA (CFSS_AA=off|smaa ; CFSS_AA_QUALITY=low|high ; CFSS_AA_EDGE=0.10)
@@ -35,6 +28,14 @@ case "${1:-}" in
         ;;
     esac
     [ -n "${CFSS_OVERLAY_TRUSTED:-}" ] && ARGS="$ARGS --overlay-trusted $CFSS_OVERLAY_TRUSTED"
+    # round 18: frame generation (mid-frame synthesis) -- needs NPU flow; CFSS_FG=on (default on; set CFSS_FG=off to disable)
+    FG="${CFSS_FG:-on}"
+    case "${CFSS_FEATURE_FRAMEGEN:-0}" in 1|true|on)
+      if [ "$FG" != "off" ] && [ "$FG" != "0" ]; then
+        ARGS="$ARGS --fg on --fg-maxflow ${CFSS_FG_MAXFLOW:-64}"
+      fi
+      ;;
+    esac
     echo "=== $(date) rt_ctl start: $ARGS $*" >> "$LOG"
     sh -c "\"$HERE/cfss_rt\" $ARGS $* >> \"$LOG\" 2>&1 & echo \$! > \"$PIDF\""
     sleep 0.2; echo "started pid=$(cat $PIDF 2>/dev/null)"

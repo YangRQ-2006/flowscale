@@ -1250,3 +1250,64 @@ dumpsys input | grep -i -A3 cfss
 | 默认开 TSR（`--sr-tsr`） | NO（默认 off） | r16 五段实测 flow_ipc 26.69ms 是瓶颈，总耗时远超 5ms 预算 |
 | 更大的 SR 模型 / 更强网络结构 | NO | 功耗与延迟不划算，冻结 24/24 结构 |
 | 拆包改资源 / 注入网游进程 | NO | 协议与封号风险 |
+
+## 第十八轮（r18）：帧生成（frame generation / mid-frame synthesis）接入 `cfss_rt`
+
+`FEATURE_FRAMEGEN` 从"只有开关"补齐为真正可用的插帧 pass：每收到 1 帧真实帧，输出 **cur + 合成中间帧** 两帧（2× 输出帧率）。
+
+### 1. 新增参数与输出
+
+- `--fg on|off`（默认 `off`）、`--fg-maxflow <float>`（默认 `64.0`，|d| 上限，单位输出像素）
+- `nativeInit(..., int fgMode, float fgMaxFlow)`：`fgMode 0=off / 1=on`；新增 JNI `nativeGetFgMs()` / `nativeGetFgCalls()`
+- 启动日志：`fg=on maxflow=64.0`；初始化日志：`fg pass ready: mode=mid res=WxH maxflow=64.0 flow=256x128 npu=connected|OFF`
+- `stats` 行新增 `fg_pass_avg=%.2fms fg_calls=%d`（`--fg off` 时恒为 `0.00` / `0`）
+- 版本号仍 `v0.0.6`
+
+### 2. 算法（`FRAG_FG`，与 `cfss_gpu/shaders/warp_blend.frag` 数学一致）
+
+```
+mid(x,y) = 0.5 * prev(x + 0.5*d) + 0.5 * cur(x - 0.5*d)
+d = flow(vUv) * (W/FLOW_FW, H/FLOW_FH)      // 低清 flow 像素 → 输出像素
+if (|d| > uMaxFlow) d *= uMaxFlow/|d|
+mid = clamp(mid, mn - 0.02, mx + 0.02)      // mn/mx 取 {cur, prev(+off), cur(-off), cur(+off)} 邻域，抑制遮挡处拖影
+```
+
+- **HUD 遮罩区（`uHud[16]/uHudCount`）直接输出 cur**，不 warp，防 UI 鬼影；
+- flow 来自 `qnn_runner` 的 `flow_mem`（复用 `nativeNpuInit` 与 `tsr_run_flow()`，不新增 socket / shm）；`fgMode!=0` 时 Java 侧也会调 `nativeNpuInit`；
+- NPU 不可用（`tsr_run_flow()` 返回 0）→ **不 present 中间帧**，仅正常输出原帧（安全降级）；
+- 每帧流程：`fg_copy_to_cur(最终输出纹理)` → `fg_grab_lowres_from_cur()`（blit 到 256×128 + readPixels）→ `tsr_run_flow()` → `fg_render_mid()` → `fg_present_mid()`（先 present 中间帧）→ 交换 prev/cur 纹理并重建 `g_fgCurFbo` 绑定；首帧只把当前低清帧写入 `g_lr_prev` 作种子。
+
+### 3. 管线接线（`cfss_rt_jni.c`）
+
+- `direct_win = win_direct && !tsr && !aa && !fg`：开 fg 时强制走纹理 FBO（中间帧要先 present，最终帧再画窗口）；
+- TSR 的 `out_fbo = (win_direct && !aa_on && !fg_on) ? 0 : g_fbo`；AA 的 `final_out = (win_direct && !fg_on) ? 0 : g_fbo`；
+- AA 之后、dump 之前插入 FG 块；FG 完成后 `out_fbo` 归到 `g_fbo` 或 `g_fbo2`（不为 0）；
+- present 新增分支 `else if (win_direct && out_fbo != 0)`：`prog2D` 把最终纹理画到 window 默认 FB 再 `eglSwapBuffers`（fg 时最终帧不在 FB0）；
+- `init_gl()` 末尾 `if (g_fg_mode)`：link `FRAG_FG`，建 `g_fgTexPrev/g_fgTexCur/g_fgTexMid`（RGBA8 `g_w×g_h`）、`g_fgFbo`（→Mid）、`g_fgCurFbo`（→Cur）；若 TSR 没开则顺带创建 `g_flowTex`、`g_lrTex/g_lrFbo` 与 `g_lr_*` 缓冲；缺任一必需 uniform 返回 `-6`；
+- `nativeClose` 释放 fg program / 3 纹理 / 2 FBO（以及 flow/lr 资源）。
+
+### 4. `rt_ctl.sh` 透传
+
+`CFSS_FEATURE_FRAMEGEN=1 && CFSS_FG!=off` → `--fg on --fg-maxflow ${CFSS_FG_MAXFLOW:-64}`。
+模块侧 `common/core.sh` 已透传 `CFSS_FEATURE_FRAMEGEN`（本轮无需改动）。
+
+### 5. 设备侧验收
+
+```sh
+M=/data/adb/modules/cfss_universal/backends/qcom_npu
+# 1) 语法回归：--fg off 应与 r17 完全一致（只多 fg_pass_avg=0.00 fg_calls=0）
+$M/cfss_rt --overlay none --sr off --aa off --seconds 8 --stats-every 60
+# 2) 开插帧（离屏，需 NPU flow：qnn_runner 起来）
+$M/backend.sh start com.ss.android.ugc.aweme 2>/dev/null || true
+$M/cfss_rt --overlay none --sr off --fg on --seconds 10 --stats-every 60
+#    期望：fg=on maxflow=64.0 / fg pass ready: mode=mid ... npu=connected / stats 有 fg_pass_avg & fg_calls>0
+# 3) overlay 档（可见）：--overlay layer --sr lite --aa smaa --fg on，观察屏幕（fps 应 ~2× 源帧率，无黑屏/无撕裂）
+# 4) 眼睛：快速运动边缘是否有鬼影（可把 --fg-maxflow 降到 16~32 收窄）
+```
+
+### 6. 已知限制（如实）
+
+- HUD 区不 warp（直接 cur）；大面积遮挡变化处可能有轻微鬼影（已按邻域 min/max ± 0.02 钳制缓解），若鬼影呈"镜像/反向"说明 flow 方向约定相反，需把 `FRAG_FG` 里 `off` 符号取反（本轮按 `warp_blend.frag` 公式 `prev(+off) / cur(-off)` 实现）；
+- `--fg on` 与 `--sr-tsr on` 共用同一套 NPU flow / `g_lr_*` 缓冲，**不建议同时开**（TSR 默认 off）；
+- 只支持 swap 路径（`--present lock` / `ANativeWindow_lock` 路径不二次 present，仅出原帧）；
+- 中间帧在 `fg_render_mid` 内 `glFinish` + `eglSwapBuffers`，每帧两次 present；`fg_pass_avg` 含 copy/grab/flow IPC/GPU/present 全流程，预期主要开销仍是 NPU flow IPC（r16 实测 26.69ms 档，取决于当时负载）。
