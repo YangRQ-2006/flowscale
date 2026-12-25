@@ -16,6 +16,11 @@ case "${1:-}" in
     #    否则增强只生效 10 秒就没了。CFSS_RT_SECONDS 可覆盖（测试时给 8 之类）。
     ARGS="--stats-file $LOG_DIR/cfss_rt_stats.txt --seconds ${CFSS_RT_SECONDS:-86400}"
     case "${CFSS_FEATURE_SUPERRES:-0}" in 1|true|on) ARGS="$ARGS --sr lite";; esac
+    # round 18: frame generation (mid-frame synthesis) when the plugin's FEATURE_FRAMEGEN=1
+    # CFSS_FG=off 可在全局配置里强制关掉（默认跟插件走）。CFSS_FG_MAXFLOW 默认 64。
+    if [ "${CFSS_FEATURE_FRAMEGEN:-0}" = "1" ] && [ "${CFSS_FG:-on}" != "off" ]; then
+      ARGS="$ARGS --fg on --fg-maxflow ${CFSS_FG_MAXFLOW:-64}"
+    fi
     HUD="${CFSS_HUD_MASKS:-}"
     if [ -n "$HUD" ] && [ -f "$HUD" ]; then ARGS="$ARGS --hud-masks $HUD"; fi
     # round 17: optional SMAA post AA (CFSS_AA=off|smaa ; CFSS_AA_QUALITY=low|high ; CFSS_AA_EDGE=0.10)

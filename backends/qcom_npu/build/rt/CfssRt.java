@@ -445,8 +445,10 @@ public class CfssRt {
                                          int srMode, int srQuality, float srSharp, float srRingLo, float srRingHi,
                                          float srDown, int swapInterval,
                                          int tsrMode, float tsrTau, float tsrAmax, float tsrDetail,
-                                         float[] hudRects, int hudN, int aaMode, float aaEdge);
+                                         float[] hudRects, int hudN, int aaMode, float aaEdge, int fgMode, float fgMaxFlow);
     private static native int nativeNpuInit(String sockPath, String shmDir);
+    private static native double nativeGetFgMs();
+    private static native long nativeGetFgCalls();
     private static native int nativeAttach();
     private static native double nativeGetTsrMs();
     private static native double nativeGetFlowMs();
@@ -496,10 +498,13 @@ public class CfssRt {
                 tag, n, el, n / el, avg(sLat, n) / 1000.0, pct(sLat, n, 0.5) / 1000.0, pct(sLat, n, 0.95) / 1000.0,
                 pct(sLat, n, 0.99) / 1000.0, pct(sAge, n, 0.5) / 1000.0, pct(sAge, n, 0.95) / 1000.0, srMs, srCalls)
                 + String.format(" aa_pass_avg=%.2fms", aaMs())
+                + String.format(" fg_pass_avg=%.2fms fg_calls=%d", fgMs(), fgCalls())
                 + String.format(" tsr_pass_avg=%.2fms flow_avg=%.2fms", tsrMs, flowMs)
                 + tsrBreakdown());
     }
 
+    private static double fgMs() { try { return nativeGetFgMs(); } catch (Throwable t) { return 0.0; } }
+    private static long fgCalls() { try { return nativeGetFgCalls(); } catch (Throwable t) { return 0; } }
     private static double aaMs() {
         try { return nativeGetAaMs(); } catch (Throwable t) { return 0.0; }
     }
@@ -540,6 +545,7 @@ public class CfssRt {
         String srArg = "off", srQual = "low", hudJson = null, hudInline = null;
         float srSharp = 1.0f, srLo = 1.35f, srHi = 2.35f, srDown = -1f;
         int swapInterval = 0;  /* round 13: don't block on vsync (was default 1 on window surfaces) */
+        String fgArg = "off"; float fgMaxFlow = 64.0f;   /* r18: frame generation (mid-frame synthesis) */
         String tsrArg = "off", npuSock = null, shmDir = "/data/local/tmp/cfss_shm";  /* round 16: default off (fps 60 -> 19 with it on) */
         String aaArg = "off", aaQual = "low";   /* round 17: SMAA 1x post AA (off|smaa), low=1-pass, high=2-pass */
         float aaEdge = 0.10f;
@@ -573,6 +579,8 @@ public class CfssRt {
             else if (args[i].equals("--sr-sharp") && i + 1 < args.length) srSharp = Float.parseFloat(args[++i]);
             else if (args[i].equals("--sr-ring-lo") && i + 1 < args.length) srLo = Float.parseFloat(args[++i]);
             else if (args[i].equals("--sr-ring-hi") && i + 1 < args.length) srHi = Float.parseFloat(args[++i]);
+            else if (args[i].equals("--fg") && i + 1 < args.length) fgArg = args[++i];
+            else if (args[i].equals("--fg-maxflow") && i + 1 < args.length) fgMaxFlow = Float.parseFloat(args[++i]);
             else if (args[i].equals("--overlay-trusted") && i + 1 < args.length) sOverlayTrusted = args[++i];
             else if (args[i].equals("--aa") && i + 1 < args.length) aaArg = args[++i];
             else if (args[i].equals("--aa-quality") && i + 1 < args.length) aaQual = args[++i];
@@ -620,6 +628,8 @@ public class CfssRt {
         int tsrMode = (tsrArg.equals("on") || tsrArg.equals("1")) ? 1 : 0;
         if (npuSock == null) npuSock = findNpuSock();
         int srQuality = srQual.equals("high") ? 1 : 0;
+        int fgMode = (fgArg.equals("on") || fgArg.equals("1")) ? 1 : 0;
+        log(String.format("fg=%s maxflow=%.0f", fgArg, fgMaxFlow));
         float[] hudRects = new float[64]; int[] hudN = new int[]{0};
         if (hudJson != null) loadHudJson(hudJson, hudRects, hudN, w, h);
         if (hudInline != null) parseHudInline(hudInline, hudRects, hudN, w, h);
@@ -648,7 +658,7 @@ public class CfssRt {
             if (ovSurf == null) log("overlay unavailable -> running offscreen (no visible output)");
         }
         String dumpPath = (dumpFrame >= 0) ? (outDir + "/rt_dump.ppm") : null;
-        if (tsrMode != 0) {
+        if (tsrMode != 0 || fgMode != 0) {
             try {
                 int nr = nativeNpuInit(npuSock == null ? "" : npuSock, shmDir);
                 log("npu flow init rc=" + nr + " sock=" + npuSock + " shmDir=" + shmDir);
@@ -657,7 +667,7 @@ public class CfssRt {
         }
         int rc = nativeInit(ovSurf, w, h, 0, vflip, dumpPath, dumpFrame, impMode, presMode,
                 srMode, srQuality, srSharp, srLo, srHi, srDown, swapInterval,
-                tsrMode, tsrTau, tsrAmax, tsrDetail, hudRects, hudN[0], aaMode, aaEdge);
+                tsrMode, tsrTau, tsrAmax, tsrDetail, hudRects, hudN[0], aaMode, aaEdge, fgMode, fgMaxFlow);
         if (rc != 0) { log("nativeInit failed rc=" + rc); System.exit(2); }
 
         final ImageReader fReader = sReader;

@@ -1,8 +1,10 @@
-#!/usr/bin/env python3
-"""Sanity check of the exported ONNX models with onnxruntime CPU."""
-import numpy as np, onnxruntime as ort, sys
-for name, shape in (("sr_x2.onnx", (1,3,256,256)), ("flow.onnx", (1,6,128,256))):
-    s = ort.InferenceSession(name, providers=["CPUExecutionProvider"])
-    i = s.get_inputs()[0]
-    out = s.run(None, {i.name: np.random.rand(*shape).astype(np.float32)})[0]
-    print(f"{name}: {i.name}{i.shape} -> {s.get_outputs()[0].name}{out.shape} ok")
+#!/bin/sh
+# Build gen_seq8 (arm64-v8a) - synthetic 8-frame translation sequence + HR truth.
+set -e
+NDK=${ANDROID_NDK:-/home/user/Doubao/chats/38459869272848130/toolchain/android-ndk-r27b}
+CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang
+OUT=${1:-build-arm64}
+mkdir -p "$OUT"
+"$CC" -O2 -std=gnu11 gen_seq8.c -o "$OUT/gen_seq8" -lm
+"$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" "$OUT/gen_seq8" || true
+ls -l "$OUT/gen_seq8"

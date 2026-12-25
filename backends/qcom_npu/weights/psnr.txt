@@ -1,14 +1,10 @@
-Lite SR x2 (8,484 params, 556.0 M MAC / 256x256 tile) — DIV2K valid, 10 crops of 512x512, RGB PSNR
-  model      31.43 dB
-  bicubic    31.85 dB   (x2 factor: bicubic is already a very strong baseline)
-  bilinear   30.88 dB   -> model is +0.55 dB over bilinear, -0.41 dB vs bicubic
-Training: 45 DIV2K HR images at native resolution, random 96x96 LR patches, L1, residual on bilinear.
-
-Lite Flow gen 2 — explicit cost-volume matcher (11,839 constants, 379.8 M MAC / 128x256 frame)
-  * identical frames / all-zero input : |flow| max 0.0008 / 0.0   (exact 0 in fp32; fp16 rounding)
-  * -1 px x shift                     : dx = -1.000, dy = 0.000
-  * DIV2K noisy translations (sigma 0.012, |d| <= 4 px): EPE ~0.25 px
-  * seq8 (8-frame 1 px/frame translation + static HUD) warp residual vs oracle:
-       ours 0.0126 (interior), oracle constant flow 0.0097
-Gen 1 FlowNetS-lite (34,946 params, 276.5 M MAC) was REMOVED: it collapsed to a
-constant predictor (dy ~ -0.10 for every input, EPE ~1.5 px), see round-6 README.
+#!/bin/sh
+# Build gen_seq8 (arm64-v8a) - synthetic 8-frame translation sequence + HR truth.
+set -e
+NDK=${ANDROID_NDK:-/home/user/Doubao/chats/38459869272848130/toolchain/android-ndk-r27b}
+CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang
+OUT=${1:-build-arm64}
+mkdir -p "$OUT"
+"$CC" -O2 -std=gnu11 gen_seq8.c -o "$OUT/gen_seq8" -lm
+"$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" "$OUT/gen_seq8" || true
+ls -l "$OUT/gen_seq8"
