@@ -317,7 +317,16 @@ cmd_state() {
     echo "GPU_TEMP=$GPU_TEMP"
     echo "NPU_TEMP=$NPU_TEMP"
     echo "BATTERY_TEMP=$BATTERY_TEMP"
-    _rr=$(dumpsys display 2>/dev/null | sed -n 's/.*renderFrameRate \([0-9.]*\).*/\1/p' | head -1)
+    # 注意：这里原来直接 dumpsys display（本机 2–10s/次，且 dumpsys display → PowerManagerService.dump
+    # 在 system_server 内持输出锁写管道；读端慢时会把 system_server 卡到 Watchdog 杀进程→软重启）。
+    # 改为读缓存 data/state/refresh_rate（由 cfss_refresh_apply / refresh 时刷新，60s 有效）。
+    _rr=$(sed -n '1p' "$CFSS_STATE_DIR/refresh_rate" 2>/dev/null)
+    _rt=$(sed -n '2p' "$CFSS_STATE_DIR/refresh_rate" 2>/dev/null)
+    _now2=$(date +%s 2>/dev/null || echo 0)
+    case "$_rr$_rt" in *[!0-9.]*) _rr="" ;; esac
+    if [ -z "$_rr" ] || [ -z "$_rt" ] || [ $((_now2 - _rt)) -gt 60 ] 2>/dev/null; then
+        _rr="$REFRESH_TARGET"
+    fi
     echo "REFRESH_RATE=${_rr:-0}"
     # 功耗/频率指标
     _cur=$(cat /sys/class/power_supply/battery/current_now 2>/dev/null)

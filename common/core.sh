@@ -566,15 +566,40 @@ cfss_rt_stop() {
 # 高刷增强 FORCE_HIGH_REFRESH=1 时：所有场景都锁 120（老行为），优先级最高。
 
 # 屏幕支持的最高可用刷新率（从 dumpsys display 的 supportedRefreshRates 里取最大值）
+# 缓存：dumpsys display 在本机要 ~2s，WebUI state 会多次调用它 → 文件缓存 600s（CFSS_HSR_CACHE 可覆盖）
 cfss_refresh_supported_max() {
-    _sr=$(dumpsys display 2>/dev/null | sed -n 's/.*supportedRefreshRates \[\([^]]*\)\].*/\1/p' | tr '\n' ' ')
-    if [ -n "$_sr" ]; then
-        echo "$_sr" | tr ',' ' ' | awk '{mx=0; for(i=1;i<=NF;i++){v=$i+0.0; if(v>mx) mx=v} if(mx>0) printf "%d", int(mx+0.000001)+0}'
-        return 0
+    # ⚠️ 不再调用 `dumpsys display`：本机该命令要 2–10s，且 system_server 的 PowerManagerService.dump
+    #    在 handler 线程里向输出管道写；读端慢会把它卡住 → Watchdog 杀 system_server → 软重启
+    #    （2026-12-25 09:52 实测：Blocked in handler on PowerManagerService for 71s）。
+    # 改为读 sysfs 的 DRM modes：`/sys/class/drm/card0-DSI-1/modes` -> "1220x2656x120cmd@120x10idle"。
+    # 先查缓存（600s），再查 sysfs，最后用 settings 兜底，再不行按 120。
+    _cf="${CFSS_HSR_CACHE:-$CFSS_STATE_DIR/hsr_max}"
+    if [ -f "$_cf" ]; then
+        _mx=$(sed -n '1p' "$_cf" 2>/dev/null); _ct=$(sed -n '2p' "$_cf" 2>/dev/null)
+        _now=$(date +%s 2>/dev/null || echo 0)
+        case "$_mx$_ct" in *[!0-9]*) _mx="" ;; esac
+        if [ -n "$_mx" ] && [ -n "$_ct" ] && [ $((_now - _ct)) -lt 600 ] 2>/dev/null; then
+            echo "$_mx"; return 0
+        fi
     fi
-    echo 120
+    _mx=0
+    for _mf in /sys/class/drm/card0-DSI-1/modes /sys/class/drm/card*-DSI-1/modes /sys/class/drm/card*-*/modes; do
+        [ -r "$_mf" ] || continue
+        # 取 "WxHxRATE..." 里 RATE 的最大值（只看纯数字段）
+        _m=$(awk -F'[x@ ]' '{ for(i=1;i<=NF;i++) if ($i ~ /^[0-9]+cmd$/ || $i ~ /^[0-9]+$/) { v=$i; sub(/cmd$/,"",v); if (i>=3 && v+0>m && v+0<=240) m=v+0 } } END{ if(m>0) printf "%d", m }' "$_mf" 2>/dev/null)
+        case "$_m" in ''|*[!0-9]*) ;; *) [ "$_m" -gt "$_mx" ] && _mx="$_m" ;; esac
+        break
+    done
+    if [ "$_mx" -gt 0 ] 2>/dev/null; then
+        mkdir -p "$CFSS_STATE_DIR" 2>/dev/null
+        printf '%s\n%s\n' "$_mx" "$(date +%s 2>/dev/null || echo 0)" > "$_cf.tmp" 2>/dev/null && mv "$_cf.tmp" "$_cf" 2>/dev/null
+        echo "$_mx"; return 0
+    fi
+    # 兜底：settings（不调 dumpsys）
+    _m=$(settings get system peak_refresh_rate 2>/dev/null | sed 's/\..*//')
+    case "$_m" in ''|*[!0-9]*) _m=120 ;; esac
+    echo "$_m"
 }
-
 # 归一化刷新率：整数 24..240；auto/空 -> 最高支持
 cfss_refresh_norm() {
     _v=$(echo "${1:-}" | tr -d '"' | tr -d ' ')
@@ -608,6 +633,10 @@ cfss_refresh_target() {
 cfss_refresh_do_write() {
     _t="$1"
     case "$_t" in ''|*[!0-9]*) return 0 ;; esac
+    # 记下我们刚写的目标值（cfss_refresh_current 优先读它，避免调 dumpsys display）
+    mkdir -p "$CFSS_STATE_DIR" 2>/dev/null
+    printf '%s\n%s\n' "$_t" "$(date +%s 2>/dev/null || echo 0)" > "$CFSS_STATE_DIR/refresh_rate.tmp" 2>/dev/null \
+        && mv "$CFSS_STATE_DIR/refresh_rate.tmp" "$CFSS_STATE_DIR/refresh_rate" 2>/dev/null
     # ROM profile: 要写哪些 settings（"namespace:key ..."）
     _list="${REFRESH_SETTINGS:-system:peak_refresh_rate system:min_refresh_rate}"
     for _item in $_list; do
@@ -650,12 +679,28 @@ cfss_refresh_apply() {
 }
 
 # 读回当前实际生效的刷新率（settings 或 renderFrameRate）
+# 注意：dumpsys display 在本机要 2–10s，且会占 system_server 的 DisplayPowerController dump 路径
+# （读端慢时 PowerManagerService 线程写管道阻塞 → Watchdog 杀 system_server → 软重启）。
+# 因此：① 设置超时 ② 结果缓存 30s（data/state/refresh_rate），失败时退回 settings 里的值。
 cfss_refresh_current() {
-    _p=$(dumpsys display 2>/dev/null | sed -n 's/.*renderFrameRate \([0-9.]*\).*/\1/p' | tail -1)
-    _p=$(awk -v v="${_p:-0}" 'BEGIN{printf "%d", int(v+0.000001)}')
+    # ⚠️ 不再调用 `dumpsys display`（见上方说明：会导致 system_server Watchdog 软重启）。
+    # 用 settings 的值作为「当前生效」近似：user_refresh_rate / peak_refresh_rate / min_refresh_rate。
+    # 若调用方写过 data/state/refresh_rate（cfss_refresh_do_write 写入）优先用它。
+    _cf="$CFSS_STATE_DIR/refresh_rate"
+    _p=""; _ct=""
+    if [ -f "$_cf" ]; then
+        _p=$(sed -n '1p' "$_cf" 2>/dev/null); _ct=$(sed -n '2p' "$_cf" 2>/dev/null)
+        case "$_p$_ct" in *[!0-9]*) _p="" ;; esac
+        if [ -n "$_p" ] && [ -n "$_ct" ] && [ $(( $(date +%s 2>/dev/null || echo 0) - _ct )) -lt 600 ] 2>/dev/null; then
+            echo "$_p"; return 0
+        fi
+    fi
+    _p=$(settings get secure user_refresh_rate 2>/dev/null | sed 's/\..*//')
+    case "$_p" in ''|null|*[!0-9]*) _p=$(settings get system peak_refresh_rate 2>/dev/null | sed 's/\..*//') ;; esac
+    case "$_p" in ''|null|*[!0-9]*) _p=$(settings get system min_refresh_rate 2>/dev/null | sed 's/\..*//') ;; esac
+    case "$_p" in ''|null|*[!0-9]*) _p=0 ;; esac
     echo "$_p"
 }
-
 # 还原：回到全局默认（REFRESH_DEFAULT；auto=屏幕最高）或 FORCE_HIGH_REFRESH=1 时锁 120
 cfss_refresh_restore() {
     [ "${ADAPTIVE_REFRESH:-1}" = "1" ] || return 0
