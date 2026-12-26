@@ -1,31 +1,37 @@
-#!/bin/sh
-# Build cfss_rt: native JNI lib (EGL/GLES3, HardwareBuffer -> EGLImage blit) + CfssRt.jar + wrapper.
-# Needs NDK r27b and the Android SDK build-tools (d8) / JDK 17.
-set -e
-HERE=$(cd "$(dirname "$0")" && pwd)
-NDK=${ANDROID_NDK:-/home/user/Doubao/chats/38459869272848130/toolchain/android-ndk-r27b}
-CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang
-STRIP=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip
-SDK=${ANDROID_SDK_ROOT:-/home/user/Doubao/chats/38459869272848130/android-sdk}
-BT=${BUILD_TOOLS:-$SDK/build-tools/35.0.0}
-JAR_ANDROID=${ANDROID_JAR:-$SDK/platforms/android-35/android.jar}
-JAVAC=${JAVAC:-$SDK/jdk-17.0.21.1+2/bin/javac}
-JAR=${JAR:-$SDK/jdk-17.0.21.1+2/bin/jar}
-OUT=${1:-$HERE/build-arm64}
-mkdir -p "$OUT/classes"
+#version 300 es
+/*
+ * hud_mask.frag -- FlowScale HUD protection pass.
+ *
+ * Rectangular HUD regions (minimap, FPS counter, skill bar, ...) must keep the
+ * ORIGINAL pixels of the current frame and never receive interpolated / SR
+ * content (avoids ghosting and text smearing on top of UI).
+ *
+ * Inputs : uMid  : interpolated frame   (RGB16F texture)
+ *          uBase : original current frame (RGB16F texture)
+ *          uHud[16] : normalized rects x0,y0,x1,y1 in 0..1 (origin = image row 0)
+ *          uHudCount: number of valid rects (0..16)
+ * Output : inside any rect -> uBase pixel ; outside -> uMid pixel
+ */
+precision highp float;
 
-$CC -O2 -std=gnu11 -fPIC -I"$HERE" cfss_rt_jni.c -shared -fPIC -o "$OUT/libcfss_rt.so" -lEGL -lGLESv3 -landroid -lnativewindow -llog -lm
-$STRIP "$OUT/libcfss_rt.so" || true
+uniform sampler2D uMid;
+uniform sampler2D uBase;
+uniform vec4 uHud[16];
+uniform int  uHudCount;
 
-"$JAVAC" -source 8 -target 8 -bootclasspath "$JAR_ANDROID" -classpath "$JAR_ANDROID" -d "$OUT/classes" CfssRt.java
-"$BT/d8" --lib "$JAR_ANDROID" --output "$OUT" $(find "$OUT/classes" -name '*.class')
-(cd "$OUT" && "$JAR" cf cfss_rt.jar classes.dex)
+in  vec2 vUv;
+out vec4 oColor;
 
-cat > "$OUT/cfss_rt" <<'WRAP'
-#!/system/bin/sh
-# cfss_rt -- FlowScale minimal real-time loop (VirtualDisplay -> HardwareBuffer -> EGLImage -> GL blit -> overlay)
-HERE=$(cd "$(dirname "$0")" && pwd)
-CLASSPATH="$HERE/cfss_rt.jar" exec app_process /system/bin CfssRt --lib "$HERE/libcfss_rt.so" "$@"
-WRAP
-chmod 755 "$OUT/cfss_rt"
-ls -l "$OUT/cfss_rt" "$OUT/cfss_rt.jar" "$OUT/libcfss_rt.so"
+void main() {
+    float m = 0.0;
+    for (int i = 0; i < 16; i++) {
+        if (i >= uHudCount) break;
+        vec4 r = uHud[i];
+        vec2 lo = min(r.xy, r.zw);
+        vec2 hi = max(r.xy, r.zw);
+        if (vUv.x >= lo.x && vUv.x <= hi.x && vUv.y >= lo.y && vUv.y <= hi.y) m = 1.0;
+    }
+    vec4 mid  = texture(uMid,  vUv);
+    vec4 base = texture(uBase, vUv);
+    oColor = vec4(mix(mid.rgb, base.rgb, m), 1.0);
+}

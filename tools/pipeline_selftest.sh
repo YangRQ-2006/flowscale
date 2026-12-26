@@ -1,65 +1,45 @@
 #!/system/bin/sh
-# Build a release zip of the module (without runtime data, logs, secrets, proprietary libs)
-set -u
-M=${0%/*}
-case "$M" in */*) M=$(cd "$M/.." 2>/dev/null && pwd) ;; *) M=/data/adb/modules/cfss_universal ;; esac
-[ -d "$M" ] || M=/data/adb/modules/cfss_universal
-VER=$(sed -n 's/^version=//p' "$M/module.prop" | head -1)
-OUTDIR="${1:-/storage/emulated/0/Download/cfss_universal/releases}"
-STAGE=/data/local/tmp/cfss_release_stage
-ZIPNAME="flowscale-v${VER}.zip"
-mkdir -p "$OUTDIR" || exit 1
-if ! command -v zip >/dev/null 2>&1; then
-    echo "未找到 zip 命令。请在云主机/Termux 中运行本脚本，或先把暂存目录打包。"
-    echo "（模块设备上通常只有 unzip，没有 zip）"
-    exit 2
+# 离线验证 NPU Flow + CPU warp/blend + NPU SR 链路（需要云端编译的 cfss_offline）
+M=/data/adb/modules/cfss_universal
+B="$M/backends/qcom_npu"
+OUT=/data/local/tmp/cfss_offline_out
+BIN="$B/cfss_offline"
+
+if [ ! -x "$BIN" ]; then
+  echo "缺少 $BIN，请先用 for_cloud 里的 build 脚本编译 cfss_offline 并推回"
+  exit 1
 fi
-rm -rf "$STAGE" "$OUTDIR/$ZIPNAME"
-mkdir -p "$STAGE/cfss_universal"
 
-copy_item() {
-    [ -e "$1" ] || return 0
-    cp -a "$1" "$STAGE/cfss_universal/" || exit 1
-}
+# 先确保 qnn_runner 已有 sr_x2 上下文（probe 会 staging runtime）
+sh "$B/backend.sh" probe com.miHoYo.Yuanshen || { echo "NPU probe 失败"; exit 1; }
 
-# core module files
-for f in module.prop service.sh uninstall.sh action.sh README.md README_en.md LICENSE .gitignore; do
-    copy_item "$M/$f"
-done
-for d in common tools webroot plugins; do copy_item "$M/$d"; done
-mkdir -p "$STAGE/cfss_universal/backends"
-copy_item "$M/backends/README.md"
-copy_item "$M/backends/example"
-mkdir -p "$STAGE/cfss_universal/backends/qcom_npu"
-for f in backend.sh backend.conf backend_vendor.sh README.md BUILD_README.md; do
-    copy_item "$M/backends/qcom_npu/$f"
-done
-for d in build models pipeline tools weights; do copy_item "$M/backends/qcom_npu/$d"; done
+# 启动一个临时守护进程（用不存在的包名避免和前台插件冲突）
+PKG=com.cfss.selftest
+RT_TMP=/data/local/tmp/cfss_qnn_state/$PKG
+rm -rf "$RT_TMP" "$OUT"* 2>/dev/null
+SHORT_OUT=/data/local/tmp/cfss_off
+rm -rf "$SHORT_OUT"* 2>/dev/null
 
-# optional binaries / models if present (exclude proprietary runtime .so)
-[ -f "$M/backends/qcom_npu/qnn_runner" ] && copy_item "$M/backends/qcom_npu/qnn_runner"
-[ -f "$M/backends/qcom_npu/cfss_offline" ] && copy_item "$M/backends/qcom_npu/cfss_offline"
-[ -f "$M/backends/qcom_npu/models/sr_x2.bin" ] && copy_item "$M/backends/qcom_npu/models/sr_x2.bin"
-[ -f "$M/backends/qcom_npu/models/flow.bin" ] && copy_item "$M/backends/qcom_npu/models/flow.bin"
-[ -f "$M/backends/qcom_npu/models/sr_x2_v79.bin" ] && copy_item "$M/backends/qcom_npu/models/sr_x2_v79.bin"
-[ -f "$M/backends/qcom_npu/models/flow_v79.bin" ] && copy_item "$M/backends/qcom_npu/models/flow_v79.bin"
-[ -f "$M/backends/qcom_npu/weights/sr_x2.npz" ] && copy_item "$M/backends/qcom_npu/weights/sr_x2.npz"
-[ -f "$M/backends/qcom_npu/weights/flow.npz" ] && copy_item "$M/backends/qcom_npu/weights/flow.npz"
+sh "$B/backend.sh" start "$PKG" || exit 1
+SOCK="$RT_TMP/qnn_runner_$PKG.sock"
+i=0
+while [ ! -S "$SOCK" ] && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done
+if [ ! -S "$SOCK" ]; then
+  echo "qnn_runner socket 未创建: $SOCK"
+  sh "$B/backend.sh" stop "$PKG"
+  exit 1
+fi
 
-# clean
-rm -rf "$STAGE/cfss_universal/data" "$STAGE/cfss_universal/docs" 2>/dev/null
-find "$STAGE/cfss_universal" -name '*.pyc' -delete 2>/dev/null
-find "$STAGE/cfss_universal" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null
-find "$STAGE/cfss_universal" -name '*.log' -o -name '*.pid' -o -name '*.sock' | while read -r x; do rm -f "$x"; done 2>/dev/null
+# 等守护进程完成模型加载（子进程 fork 后加载，稍微等一会）
+sleep 2
 
-cd "$STAGE" || exit 1
-zip -r -q "$OUTDIR/$ZIPNAME" cfss_universal 2>/dev/null || {
-    # busybox zip may be unavailable: use tar? prefer zip
-    busybox zip -r -q "$OUTDIR/$ZIPNAME" cfss_universal 2>/dev/null || {
-        echo "zip command unavailable; staged at $STAGE"
-        exit 1
-    }
-}
-echo "release: $OUTDIR/$ZIPNAME"
-ls -lh "$OUTDIR/$ZIPNAME"
-rm -rf "$STAGE"
+CFSS_RUNTIME_DIR="$RT_TMP" "$BIN" --ipc "$SOCK" --synth --out "$SHORT_OUT"
+rc=$?
+
+# 移到最终目录便于查看
+mkdir -p /sdcard/Download/cfss_universal/offline_out 2>/dev/null
+cp -f "$SHORT_OUT"_prev.ppm "$SHORT_OUT"_mid.ppm "$SHORT_OUT"_sr.ppm /sdcard/Download/cfss_universal/offline_out/ 2>/dev/null
+
+sh "$B/backend.sh" stop "$PKG" >/dev/null 2>&1
+rm -rf "$RT_TMP" "$SHORT_OUT"* 2>/dev/null
+exit $rc

@@ -1,78 +1,37 @@
-// htp_ext_shim.cpp - C shim over the QNN HTP NetRun backend-extensions interface
-// (libQnnHtpNetRunExtensions.so: createBackendInterface/IBackend), so the C
-// runner can load an extensions JSON (perf_profile, rpc_control_latency, ...) and
-// obtain the QnnDevice_Config_t list (beforeCreateDevice) for QnnDevice_create.
-//
-// Compiled with the NDK clang++ (libc++), matching the ABI of the QNN libs.
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <dlfcn.h>
-#include <string>
+#version 300 es
+/*
+ * hud_mask.frag -- FlowScale HUD protection pass.
+ *
+ * Rectangular HUD regions (minimap, FPS counter, skill bar, ...) must keep the
+ * ORIGINAL pixels of the current frame and never receive interpolated / SR
+ * content (avoids ghosting and text smearing on top of UI).
+ *
+ * Inputs : uMid  : interpolated frame   (RGB16F texture)
+ *          uBase : original current frame (RGB16F texture)
+ *          uHud[16] : normalized rects x0,y0,x1,y1 in 0..1 (origin = image row 0)
+ *          uHudCount: number of valid rects (0..16)
+ * Output : inside any rect -> uBase pixel ; outside -> uMid pixel
+ */
+precision highp float;
 
-#include "IBackend.hpp"
+uniform sampler2D uMid;
+uniform sampler2D uBase;
+uniform vec4 uHud[16];
+uniform int  uHudCount;
 
-using qnn::tools::netrun::IBackend;
-typedef IBackend* (*create_fn_t)();
-typedef void (*destroy_fn_t)(IBackend*);
+in  vec2 vUv;
+out vec4 oColor;
 
-struct HtpExt {
-  void* lib;
-  IBackend* iface;
-  destroy_fn_t destroy;
-  QnnDevice_Config_t** dev_configs;
-  uint32_t dev_config_count;
-};
-
-extern "C" {
-
-void* htp_ext_open(const char* so_path, void* backend_lib_handle, const char* json_path,
-                   void* log_cb, int log_level) {
-  void* lib = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
-  if (!lib) { fprintf(stderr, "[htpext] dlopen %s: %s\n", so_path, dlerror()); return nullptr; }
-  create_fn_t create = (create_fn_t)dlsym(lib, "createBackendInterface");
-  destroy_fn_t destroy = (destroy_fn_t)dlsym(lib, "destroyBackendInterface");
-  if (!create || !destroy) { fprintf(stderr, "[htpext] missing create/destroy symbols\n"); return nullptr; }
-  IBackend* iface = create();
-  if (!iface) { fprintf(stderr, "[htpext] createBackendInterface returned null\n"); return nullptr; }
-  if (log_cb) {
-    iface->setupLogging((QnnLog_Callback_t)log_cb, (QnnLog_Level_t)log_level);
-  }
-  if (!iface->initialize(backend_lib_handle)) {
-    fprintf(stderr, "[htpext] initialize() failed\n"); destroy(iface); return nullptr;
-  }
-  if (!iface->loadConfig(std::string(json_path))) {
-    fprintf(stderr, "[htpext] loadConfig(%s) failed\n", json_path); destroy(iface); return nullptr;
-  }
-  HtpExt* e = new HtpExt{lib, iface, destroy, nullptr, 0};
-  return e;
+void main() {
+    float m = 0.0;
+    for (int i = 0; i < 16; i++) {
+        if (i >= uHudCount) break;
+        vec4 r = uHud[i];
+        vec2 lo = min(r.xy, r.zw);
+        vec2 hi = max(r.xy, r.zw);
+        if (vUv.x >= lo.x && vUv.x <= hi.x && vUv.y >= lo.y && vUv.y <= hi.y) m = 1.0;
+    }
+    vec4 mid  = texture(uMid,  vUv);
+    vec4 base = texture(uBase, vUv);
+    oColor = vec4(mix(mid.rgb, base.rgb, m), 1.0);
 }
-
-// Returns pointer to the extensions' device config array (count in *count).
-// The array stays owned by the extensions object (valid until htp_ext_close).
-QnnDevice_Config_t** htp_ext_device_configs(void* handle, uint32_t soc_model, uint32_t* count) {
-  HtpExt* e = (HtpExt*)handle;
-  if (!e || !e->iface) return nullptr;
-  e->dev_configs = nullptr;
-  e->dev_config_count = 0;
-  if (!e->iface->beforeCreateDevice(&e->dev_configs, &e->dev_config_count, soc_model)) {
-    fprintf(stderr, "[htpext] beforeCreateDevice() failed\n");
-    return nullptr;
-  }
-  if (count) *count = e->dev_config_count;
-  return e->dev_configs;
-}
-
-void htp_ext_after_device(void* handle) {
-  HtpExt* e = (HtpExt*)handle;
-  if (e && e->iface) e->iface->afterCreateDevice();
-}
-
-void htp_ext_close(void* handle) {
-  HtpExt* e = (HtpExt*)handle;
-  if (!e) return;
-  if (e->iface && e->destroy) e->destroy(e->iface);
-  delete e;
-}
-
-}  // extern "C"

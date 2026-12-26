@@ -1,15 +1,37 @@
-# weights/ — constants / tensors for the lite SR / Flow graphs
+#version 300 es
+/*
+ * hud_mask.frag -- FlowScale HUD protection pass.
+ *
+ * Rectangular HUD regions (minimap, FPS counter, skill bar, ...) must keep the
+ * ORIGINAL pixels of the current frame and never receive interpolated / SR
+ * content (avoids ghosting and text smearing on top of UI).
+ *
+ * Inputs : uMid  : interpolated frame   (RGB16F texture)
+ *          uBase : original current frame (RGB16F texture)
+ *          uHud[16] : normalized rects x0,y0,x1,y1 in 0..1 (origin = image row 0)
+ *          uHudCount: number of valid rects (0..16)
+ * Output : inside any rect -> uBase pixel ; outside -> uMid pixel
+ */
+precision highp float;
 
-Everything in `build/onnx/gen_models.py` loads its tensors from here (SR) or derives
-them analytically (Flow gen 2), so regenerating the ONNX is a no-op:
+uniform sampler2D uMid;
+uniform sampler2D uBase;
+uniform vec4 uHud[16];
+uniform int  uHudCount;
 
-* `sr_x2.npz`   : conv1_w/b, conv2_w/b, conv3_w/b   (3x3 convs 3->24->24->12, PixelShuffle 2)
-                  trained by `train_lite.py` on DIV2K; accuracy in `psnr.txt`.
-* `flow_cv.npz` : *constants only, nothing learned* — la_w (ITU-R 601 luma), shift_w
-                  (81 one-hot 9x9 shift kernels for sx,sy in [-4,4]), beta = 250,
-                  radius = 4, smooth = 31.  The flow graph is an explicit cost-volume
-                  matcher written in `make_flow()`; the file just documents its numbers.
+in  vec2 vUv;
+out vec4 oColor;
 
-`weights/flow.npz` (FlowNetS-lite, generation 1) was removed in round 6: it never
-converged (constant predictor, EPE ~1.5 px, output dy ~ -0.10 for every input) and is
-no longer referenced by any graph.
+void main() {
+    float m = 0.0;
+    for (int i = 0; i < 16; i++) {
+        if (i >= uHudCount) break;
+        vec4 r = uHud[i];
+        vec2 lo = min(r.xy, r.zw);
+        vec2 hi = max(r.xy, r.zw);
+        if (vUv.x >= lo.x && vUv.x <= hi.x && vUv.y >= lo.y && vUv.y <= hi.y) m = 1.0;
+    }
+    vec4 mid  = texture(uMid,  vUv);
+    vec4 base = texture(uBase, vUv);
+    oColor = vec4(mix(mid.rgb, base.rgb, m), 1.0);
+}

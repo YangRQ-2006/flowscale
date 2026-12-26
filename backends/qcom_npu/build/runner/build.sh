@@ -1,22 +1,37 @@
-#!/bin/sh
-# Build qnn_runner (arm64-v8a, Android) against the QAIRT SDK headers with NDK r27b.
-set -e
-SDK=${QAIRT_SDK_ROOT:-/home/user/Doubao/chats/38459869272848130/qairt/qairt/2.50.0.260828}
-NDK=${ANDROID_NDK:-/home/user/Doubao/chats/38459869272848130/toolchain/android-ndk-r27b}
-CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang
-OUT=${1:-build-arm64}
-mkdir -p "$OUT"
-$CC -O2 -fPIE -pie -std=gnu11 \
-  -I"$SDK/include/QNN" -I"$SDK/include/QNN/System" \
-  qnn_runner.c -o "$OUT/qnn_runner" -ldl -llog -lm
-"$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" "$OUT/qnn_runner" || true
-ls -l "$OUT/qnn_runner"
-# HTP backend extensions shim (perf_profile) -- must be built with NDK clang++ (libc++)
-CXX=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang++
-$CXX -O2 -shared -fPIC -std=c++17 \
-  -I"$SDK/examples/Genie/Genie/src/qualla/engines/qnn-api" \
-  -I"$SDK/examples/Genie/Genie/src/qualla/engines/qnn-api/IOTensor" \
-  -I"$SDK/include/QNN" -I"$SDK/include/QNN/HTP" -I"$SDK/include/QNN/System" \
-  ext/htp_ext_shim.cpp -o "$OUT/libhtpextshim.so"
-"$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" "$OUT/libhtpextshim.so" || true
-ls -l "$OUT/libhtpextshim.so"
+#version 300 es
+/*
+ * hud_mask.frag -- FlowScale HUD protection pass.
+ *
+ * Rectangular HUD regions (minimap, FPS counter, skill bar, ...) must keep the
+ * ORIGINAL pixels of the current frame and never receive interpolated / SR
+ * content (avoids ghosting and text smearing on top of UI).
+ *
+ * Inputs : uMid  : interpolated frame   (RGB16F texture)
+ *          uBase : original current frame (RGB16F texture)
+ *          uHud[16] : normalized rects x0,y0,x1,y1 in 0..1 (origin = image row 0)
+ *          uHudCount: number of valid rects (0..16)
+ * Output : inside any rect -> uBase pixel ; outside -> uMid pixel
+ */
+precision highp float;
+
+uniform sampler2D uMid;
+uniform sampler2D uBase;
+uniform vec4 uHud[16];
+uniform int  uHudCount;
+
+in  vec2 vUv;
+out vec4 oColor;
+
+void main() {
+    float m = 0.0;
+    for (int i = 0; i < 16; i++) {
+        if (i >= uHudCount) break;
+        vec4 r = uHud[i];
+        vec2 lo = min(r.xy, r.zw);
+        vec2 hi = max(r.xy, r.zw);
+        if (vUv.x >= lo.x && vUv.x <= hi.x && vUv.y >= lo.y && vUv.y <= hi.y) m = 1.0;
+    }
+    vec4 mid  = texture(uMid,  vUv);
+    vec4 base = texture(uBase, vUv);
+    oColor = vec4(mix(mid.rgb, base.rgb, m), 1.0);
+}
